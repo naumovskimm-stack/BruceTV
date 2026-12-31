@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
@@ -24,6 +25,7 @@ public class SetupActivity extends Activity {
     SharedPreferences prefs;
     LinearLayout box;
     int step;
+    boolean asked; // Accessibility was opened from here
 
     @Override
     protected void onCreate(Bundle b) {
@@ -57,6 +59,7 @@ public class SetupActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (step == HOME && blocked()) { asked = false; go(HOME, false); return; } // from the help back to how to switch it on
         if (history.isEmpty()) { finishSetup(); return; }
         go(history.pop(), false);
     }
@@ -93,6 +96,17 @@ public class SetupActivity extends Activity {
         return on != null && on.contains(getPackageName() + "/");
     }
 
+    /**
+     * From Android 13 on, the system switches this service straight back off when the app was not installed from a store.
+     * Apps can't see that, so coming back with the service still off is the sign.
+     */
+    boolean blocked() { return asked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !homeKeyOn(); }
+
+    void openAccessibility() {
+        asked = true;
+        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+    }
+
     void home() {
         box.setGravity(Gravity.CENTER);
         if (homeKeyOn()) {
@@ -100,9 +114,16 @@ public class SetupActivity extends Activity {
             row(button("Next", () -> next(DONE)));
             return;
         }
+        if (blocked()) {
+            head("Did the switch go back to Off?", "Android blocks this switch for apps that were not installed from the Play Store. A PC can lift the block once. "
+                    + "The steps are at github.com/" + Updater.REPO + ", under Troubleshooting.\n\n"
+                    + "Until then Bruce TV works, but the Home button may open the TV's own home screen, and Sleep and Restart stay off.");
+            row(button("Try again", this::openAccessibility), button("Skip", () -> next(DONE)));
+            return;
+        }
         head("Make the Home button open Bruce TV", "Google TV insists on its own home screen. To bring yours back, turn on \u201cBruce TV Home button\u201d in Accessibility. "
                 + "Bruce TV uses it for the Home button, Sleep and Restart, and for the remote's buttons while Sony's art is on.\n\nOpen Accessibility, pick \u201cBruce TV Home button\u201d and switch it On.");
-        row(button("Open Accessibility settings", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))), button("Skip", () -> next(DONE)));
+        row(button("Open Accessibility settings", this::openAccessibility), button("Skip", () -> next(DONE)));
     }
 
     void done() {

@@ -43,8 +43,10 @@ If the original Bruce TV is on the TV, uninstall it first (its settings are lost
 1. On the TV, open the app store and install **Downloader** by **AFTVnews**. Check the maker's name: there are fakes.
 2. Allow it to install apps: TV Settings › Apps › Security & restrictions › **Unknown sources** (or *Install unknown apps*) › turn on **Downloader**. The menu names differ a little per TV. You can also wait until the TV asks.
 3. Open Downloader, type the code **`7951789`** in the address field and choose **Go**. It always gets the newest version.
-4. When the download is done, choose **Install**.
+4. When the download is done, choose **Install**. If the TV says "Unsafe app blocked", see [Troubleshooting](#troubleshooting).
 5. Open **Bruce TV** and follow the [setup](#step-2-follow-the-setup-wizard-on-the-tv).
+
+On Android 13 or newer, the TV may block the Home button until you [lift the block once from a PC](#the-home-button-switch-goes-back-to-off).
 
 #### Option B: from your phone (no PC needed)
 
@@ -52,6 +54,8 @@ If the original Bruce TV is on the TV, uninstall it first (its settings are lost
 2. Send it to the TV with any file-transfer app (for example **Send Files to TV**, installed on both the phone and the TV). A USB stick works too.
 3. On the TV, open the file in a file manager (for example *Files by Google* or *X-plore*) and choose **Install**. If it says installs from this app are blocked, allow it for that file manager and go back.
 4. Open **Bruce TV** and follow the [setup](#step-2-follow-the-setup-wizard-on-the-tv).
+
+On Android 13 or newer, the TV may block the Home button until you [lift the block once from a PC](#the-home-button-switch-goes-back-to-off).
 
 #### Option C: from your PC (one command, sets everything up)
 
@@ -69,7 +73,7 @@ adb pair <pairing-ip:pairing-port> <6-digit-code>    # first time only
 .\install-tv.ps1 -Tv <ip:port>                       # the address from Wireless debugging
 ```
 
-`install-tv.ps1` downloads the latest release, installs it, grants all the permissions, turns on the **Bruce TV Home button** accessibility service, makes it your home screen and starts it. Run it again any time to update.
+`install-tv.ps1` downloads the latest release, installs it, grants all the permissions, lifts Android's block on the Home button (Android 13 or newer), turns on the **Bruce TV Home button** accessibility service, makes it your home screen and starts it. Run it again any time to update.
 
 <details>
 <summary>Option C by hand, or on Mac/Linux</summary>
@@ -83,6 +87,7 @@ adb shell appops set com.bearacle.tv WRITE_SETTINGS allow
 adb shell appops set com.bearacle.tv REQUEST_INSTALL_PACKAGES allow
 adb shell pm grant com.bearacle.tv android.permission.READ_MEDIA_IMAGES
 adb shell cmd package set-home-activity com.bearacle.tv/.MainActivity
+adb shell appops set com.bearacle.tv ACCESS_RESTRICTED_SETTINGS allow   # Android 13 or newer only
 adb shell settings put secure enabled_accessibility_services com.bearacle.tv/.KeyService
 adb shell settings put secure accessibility_enabled 1
 ```
@@ -109,6 +114,34 @@ The first time Bruce TV opens, a **setup wizard** guides you through the rest. I
 |---|---|
 | `adb` can't connect | Wireless debugging must be on, and the port changes after a TV restart. Re-read the IP:port on the TV. If it still refuses, pair again. |
 | Home button opens the stock Google TV home | Turn on **Bruce TV Home button** in Settings › Accessibility. |
+| Play Protect says "Unsafe app blocked" when you install | Bruce TV is built for an older Android version, and newer TVs warn about that. If you got the app from this page or with the Downloader code, choose **More details** › **Install anyway**. |
+| **Bruce TV Home button** goes back to Off by itself | Android blocks it. [Lift the block once from a PC](#the-home-button-switch-goes-back-to-off). |
+
+### The Home button switch goes back to Off
+
+Android 13 and newer block Accessibility for apps that were not installed from the Play Store. If you installed Bruce TV on the TV itself (Downloader, a file or a USB stick), the TV may switch **Bruce TV Home button** off again right away, without a message. Until the block is lifted, the Home button may open the TV's own home screen, and Sleep and Restart in Control Center don't work.
+
+You need a PC once. Your apps and settings stay.
+
+**With the script (Windows):** follow [Option C](#option-c-from-your-pc-one-command-sets-everything-up), also if Bruce TV is already on the TV. It lifts the block and turns the switch on.
+
+**By hand (Windows, Mac or Linux):**
+
+1. Turn on Wireless debugging on the TV and pair the PC, as in [Option C](#option-c-from-your-pc-one-command-sets-everything-up).
+2. On the PC, run:
+
+   ```bash
+   adb connect <tv-ip>:<port>
+   adb shell appops set com.bearacle.tv ACCESS_RESTRICTED_SETTINGS allow
+   ```
+
+3. On the TV, open Settings › Accessibility and turn on **Bruce TV Home button**. It now stays on.
+
+This changes Bruce TV only. To undo it, run the same `appops` line with `deny` instead of `allow`.
+
+When you are done, turn Wireless debugging off again on the TV.
+
+After that, update Bruce TV from Control Center › **Updates**. Installing it again with Downloader or from a file may bring the block back; then do this once more.
 
 ## Updates
 
@@ -126,7 +159,7 @@ Needs JDK 17+, the Android SDK and Gradle 8.14. From PowerShell:
 To publish a release (also what the TV updates from):
 
 ```powershell
-.\release.ps1 -Version 4.9 -NotesFile release-notes\4.9.md
+.\release.ps1 -Version 4.10 -NotesFile release-notes\4.10.md
 ```
 
 It bumps the version in `app/build.gradle`, builds, uploads a draft, and lets GitHub's robot make the public release from it (`.github/workflows/publish.yml`, which must be on `main`). Add `-Apk <file>` to publish a file that is already built. The app is always attached as `bruce-tv.apk`: the download links and the Downloader code need that name. Updates must be signed with the same key as the installed app (the debug keystore in `~/.android`), so keep it safe.
