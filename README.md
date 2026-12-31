@@ -8,7 +8,7 @@
 
 Plain Java · zero dependencies · about 7 MB · Android 9+ (tested on Google TV with Android 12)
 
-**Downloader code: `DOWNLOADER_CODE`** · [Download the latest APK](https://github.com/bruce-tv-launcher/BruceTV/releases/latest/download/bruce-tv.apk) · [Quick start](#quick-start)
+**Downloader code: `7951789`** · [Download the latest APK](https://github.com/bruce-tv-launcher/BruceTV/releases/latest/download/bruce-tv.apk) · [Quick start](#quick-start)
 
 </div>
 
@@ -42,7 +42,7 @@ If the original Bruce TV is on the TV, uninstall it first (its settings are lost
 
 1. On the TV, open the app store and install **Downloader** by **AFTVnews**. Check the maker's name: there are fakes.
 2. Allow it to install apps: TV Settings › Apps › Security & restrictions › **Unknown sources** (or *Install unknown apps*) › turn on **Downloader**. The menu names differ a little per TV. You can also wait until the TV asks.
-3. Open Downloader, type the code **`DOWNLOADER_CODE`** in the address field and choose **Go**. It always gets the newest version.
+3. Open Downloader, type the code **`7951789`** in the address field and choose **Go**. It always gets the newest version.
 4. When the download is done, choose **Install**.
 5. Open **Bruce TV** and follow the [setup](#step-2-follow-the-setup-wizard-on-the-tv).
 
