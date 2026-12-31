@@ -3,12 +3,10 @@ package com.bearacle.tv;
 import android.Manifest;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.view.animation.DecelerateInterpolator;
 import android.app.Activity;
 import android.app.ActivityManager;
-import android.app.AlertDialog;
-import android.app.usage.UsageStats;
-import android.app.usage.UsageStatsManager;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.content.BroadcastReceiver;
@@ -18,12 +16,12 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
@@ -32,7 +30,6 @@ import android.graphics.Shader;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
 import android.media.tv.TvInputManager;
@@ -48,16 +45,12 @@ import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.SoundEffectConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
-import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -100,55 +93,57 @@ public class MainActivity extends Activity {
             {0xFF000428, 0xFF004E92}, {0xFF0F2027, 0xFF2C5364}, {0xFF141E30, 0xFF243B55},
             {0xFF42275A, 0xFF734B6D}, {0xFF3A1C71, 0xFFD76D77, 0xFFFFAF7B}, {0xFF232526, 0xFF414345}};
 
-    static class App { String pkg, label; Drawable art; boolean banner; }
+    static class App { String pkg, label, dir; Drawable art; boolean banner; ResolveInfo from; android.content.pm.ActivityInfo info; }
     static final String TIZENTUBE = "io.gh.reisxd.tizentube.cobalt", YOUTUBE = "com.google.android.youtube.tv";
-    static final String GAME = "luna.gamemode"; // Game Mode is listed as an app (pin it to Home like any other)
 
     final ExecutorService bg = Executors.newFixedThreadPool(2);
     final Handler ui = new Handler(Looper.getMainLooper());
     final Map<String, App> apps = new HashMap<>();
+    Quiet q;         // the looks of the home screen
+    RoundIcons icons;
+    QuietRow qRow;
+    QuietTop qTop;
+    QuietGrid qGrid;
+    QuietClock qClock;
+    QuietSettings settings;
+    QuietSlide slide;
+    QuietBrowse browse;
+    View shown;      // the menu that is open over Home, or null
+    View opener;     // what was selected on Home when a menu opened, for the way back
+    String favsBefore; // the Home row as it was before the move, for Back
     List<App> sorted = new ArrayList<>();
     boolean appsDirty = true;
-    long weatherAt;
+    long weatherAt, weatherTry;
     String openFolder;
-    final List<View> frosted = new ArrayList<>();
     boolean darkOn;  // dark mode as it was when this screen inflated; the look is a theme, so a change recreates the screen
-    String moving;   // package being repositioned on the Home row (left/right moves it, OK drops it)
+    long homeAt;     // when the home screen last came back (uptime ms): Back is ignored for a second after it
+    boolean backFresh; // the last Back press was a short one, made after that second
+    String moving;   // package being repositioned on the Home row (left/right moves it, OK drops it), or a grid key while moving in Apps
+    int moveFrom = -1; // where the move in Apps began; -1 = the move is on the Home row
+    final List<String> gridKeys = new ArrayList<>(); // what the tiles in Apps are, in order: a package, or "/" and a folder's name
+    CharSequence appsTip;
     long wallTry;
+    volatile int wallPick; // counts wallpaper choices, so a slow download cannot undo a newer choice
     static final String HOME_HINT = "Hold OK on an app for options";
-    // Home layouts, picked in Control Center > Home layout (pref "layout"). Dock is the default.
-    static final String[][] LAYOUTS = {
-            {"classic", "Classic", "Greeting, apps row and buttons"},
-            {"dock", "Dock", "Big clock, one floating dock"},
-            {"bento", "Bento", "Big tiles, Game Mode as the hero"},
-            {"bottom", "Bottom bar", "Labelled icon bar along the bottom"}};
-    String layout = "dock";
-    // Button/nav look (pref "skin", theme overlays in themes.xml) and app icon size (pref "iconPct", 75..150).
-    static final String[][] SKINS = {
-            {"default", "Default"}, {"glass", "Glassy"}, {"frosted", "Frosted glass"}};
-    static final int[] SKIN_STYLE = {0, R.style.SkinGlass, R.style.SkinFrosted};
-    static final int DIM = 0x26000000; // dark mode: the layer over the wallpaper (15% black)
-    static final float DARK_SCRIM = 0.6f; // dark mode: how much of the top/bottom shading gradient shows
-    static final int OVERLAY_DIM = 0x66000000; // light mode: behind Apps, Recent, Wallpaper and Control Center, so their text reads
-    static final int[] OLD_SIZES = {75, 88, 100, 115, 130, 150}; // the steps of the old Icon size button, kept so a chosen size survives
-    List<String[]> contRows = new ArrayList<>();
+    static final int OVERLAY_DIM = 0x66000000; // behind Apps, Wallpaper and Control Center, so their text reads
     String weatherText = "";
 
     SharedPreferences prefs;
     ImageView wall;
-    View header, home, dim, appsOverlay, wallOverlay, recentOverlay, controlOverlay, continueBox;
+    View home, dim, appsOverlay, wallOverlay, controlOverlay;
+    View homeShade;  // the shade of Home, a view of its own so the slide can fade it in place
+    HomeShade homeLook;
+    View sky;        // the weather and the clock together, for the same reason
     View[] overlays;
-    LinearLayout favRow, wallRow, recentRow, continueRow;
-    GridLayout grid, ccGrid;
-    TextView greeting, weather, appsTitle, ramText, recentHint, homeHint;
-    TextView contTitle, contSub, gameSub, dockLabel;   // only some layouts have these
-    ImageView gameArt;
-    WeatherView wxScene;
+    LinearLayout wallRow;
+    ViewGroup favRow, grid;
+    TextView appsTitle, appsHint, homeHint;
     int wxCode = -1;
     boolean wxDay = true;
-    long lastGameAt;
-    View contTile;
-    ProgressBar ramBar;
+    WeatherScene scene;   // the moving weather over the picture
+    long wxAt;            // when wxCode and the wind were fetched
+    float wxWind = Float.NaN, wxGust = Float.NaN; // km/h; NaN = not known
+    boolean front, unfocused; // this screen is resumed; something else has the remote
 
     final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
@@ -157,7 +152,7 @@ public class MainActivity extends Activity {
         }
     };
     final BroadcastReceiver tick = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { updateGreeting(); applyDark(); checkDaily(); }
+        @Override public void onReceive(Context c, Intent i) { followSun(false); fetchPhotos(); checkDaily(); refreshWeather(false); weatherScene(); }
     };
 
     @Override
@@ -168,112 +163,54 @@ public class MainActivity extends Activity {
             if (prefs.getAll().isEmpty()) startActivity(new Intent(this, SetupActivity.class)); // a fresh install: set it up
             else prefs.edit().putBoolean("setup_done", true).apply(); // already in use
         }
-        layout = prefs.getString("layout", "dock");
-        if (layoutName(layout) == null) layout = "classic"; // a layout that was removed
-        int skin = skinIndex();
-        if (SKIN_STYLE[skin] != 0) getTheme().applyStyle(SKIN_STYLE[skin], true); // must be on the theme before the layout inflates
+        if (!prefs.getBoolean("sunMoved", false) && !prefs.getAll().isEmpty()) { // once, after the update to 3.6: "Nature daily" (it was the default) becomes "Time of day"
+            SharedPreferences.Editor e = prefs.edit().putBoolean("sunMoved", true);
+            if (prefs.getString("wall", "nature").equals("nature")) e.putString("wall", "sun");
+            e.apply();
+        }
+        if (!prefs.getBoolean("namesMoved", false) && !prefs.getAll().isEmpty()) // once, after the update to 4.1: the name on the selected app, no tips under the apps; a choice after that stays
+            prefs.edit().putBoolean("namesMoved", true).putBoolean("showNames", true).putBoolean("showHints", false).apply();
         darkOn = dark();
         if (darkOn) getTheme().applyStyle(R.style.SkinDark, true);
-        setContentView(layoutRes());
+        setContentView(R.layout.layout_quiet);
         applyPicture();
         wall = findViewById(R.id.wall);
         dim = findViewById(R.id.dim);
-        header = findViewById(R.id.header);
         home = findViewById(R.id.home);
+        homeShade = findViewById(R.id.homeShade);
+        sky = findViewById(R.id.sky);
         appsOverlay = findViewById(R.id.appsOverlay);
         wallOverlay = findViewById(R.id.wallOverlay);
-        recentOverlay = findViewById(R.id.recentOverlay);
         controlOverlay = findViewById(R.id.controlOverlay);
-        overlays = new View[]{appsOverlay, wallOverlay, recentOverlay, controlOverlay};
-        continueBox = findViewById(R.id.continueBox);
-        continueRow = findViewById(R.id.continueRow);
+        overlays = new View[]{appsOverlay, wallOverlay, controlOverlay};
         favRow = findViewById(R.id.favRow);
         wallRow = findViewById(R.id.wallRow);
-        recentRow = findViewById(R.id.recentRow);
         grid = findViewById(R.id.grid);
-        ccGrid = findViewById(R.id.ccGrid);
-        greeting = findViewById(R.id.greeting);
-        weather = findViewById(R.id.weather);
         appsTitle = findViewById(R.id.appsTitle);
-        ramText = findViewById(R.id.ramText);
-        ramBar = findViewById(R.id.ramBar);
-        recentHint = findViewById(R.id.recentHint);
+        appsHint = findViewById(R.id.appsHint);
+        quietSetup();
+        appsTip = appsHint.getText();
         homeHint = findViewById(R.id.homeHint);
-        contTile = findViewById(R.id.contTile);
-        contTitle = findViewById(R.id.contTitle);
-        contSub = findViewById(R.id.contSub);
-        dockLabel = findViewById(R.id.dockLabel);
-        liftDockLabel();
-        dim.setBackgroundColor(darkOn ? DIM : OVERLAY_DIM);
-        applyRecentButton();
+        quietOver();
+        applyButtons();
         applyHints();
-        if (glassy()) {
-            frost(R.id.dockBar, 24);
-            frost(R.id.controlOverlay, 24);
-            frostButtons(findViewById(android.R.id.content));
-        }
-        gameArt = findViewById(R.id.gameArt);
-        gameSub = findViewById(R.id.gameSub);
-        wxScene = findViewById(R.id.wxAnim);
-        // last known weather, so a fresh start (or a layout switch) isn't empty until the network answers
+        // last known weather, so a fresh start isn't empty until the network answers
         int hr = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         weatherText = prefs.getString("wxText", "");
         wxCode = prefs.getInt("wxCode", -1);
         wxDay = prefs.getBoolean("wxDay", hr >= 7 && hr < 19);
-        setText(weather, weatherText);
-        setText((TextView) findViewById(R.id.miniWeather), shortWeather(weatherText));
-        applyClockMode();
-        applyWx();
-        tweakNav();
+        wxAt = prefs.getLong("wxAt", 0);
+        wxWind = prefs.getFloat("wxWind", Float.NaN);
+        wxGust = prefs.getFloat("wxGust", Float.NaN);
+        scene = findViewById(R.id.weatherScene);
+        qClock.weather(shortWeather(weatherText), wxCode, wxDay);
 
-        click(R.id.navHome, v -> closeOverlays());
-        click(R.id.navApps, v -> showApps());
-        click(R.id.actApps, v -> showApps());
-        click(R.id.navRecent, v -> showRecent());
-        click(R.id.navInputs, v -> showInputs());
         click(R.id.actInputs, v -> showInputs());
-        click(R.id.navGame, v -> startGame());
-        click(R.id.actGame, v -> startGame());
         click(R.id.actWall, v -> showWallpapers());
-        // Home / Apps / Recent switch as soon as they get focus; the nav bar stays up over Apps and Recent.
-        tab(R.id.navHome, () -> { if (home.getVisibility() != View.VISIBLE) closeOverlays(); });
-        tab(R.id.navApps, () -> { if (appsOverlay.getVisibility() != View.VISIBLE) showApps(); });
-        tab(R.id.navRecent, () -> { if (recentOverlay.getVisibility() != View.VISIBLE) showRecent(); });
-        // Inputs / Game / Settings open something on top of Home, so show Home behind them, not Apps or Recent.
-        for (int id : new int[]{R.id.navInputs, R.id.navGame, R.id.navSettings})
-            tab(id, () -> { if (home.getVisibility() != View.VISIBLE) closeOverlays(false); });
-        click(R.id.navSettings, v -> showControl());
-        click(R.id.actOptimize, v -> optimize());
-        click(R.id.actRestart, v -> restartTv());
-        for (int id : new int[]{R.id.actOptimize, R.id.actRestart})
-            findViewById(id).setOnFocusChangeListener((v, f) -> zoom(v, f, 1.06f));
-        click(R.id.actSettings, v -> { if (layout.equals("dock")) showControl(); else openSettings(); }); // Dock: the gear at the top right is the Control Center
-        click(R.id.actRecent, v -> showRecent());
+        click(R.id.wallCredit, v -> showCredit());
+        click(R.id.actSettings, v -> showControl());
         click(R.id.actSleep, v -> sleep());
-        click(R.id.contTile, v -> resumeFirst());
         click(R.id.statusPill, v -> showControl());
-        for (int id : new int[]{R.id.actGame, R.id.navGame}) {
-            View g = findViewById(id);
-            if (g != null) g.setOnLongClickListener(v -> { gameMenu(); return true; });
-        }
-        float zoom = layout.equals("bento") ? 1.03f : 1.06f;
-        for (int id : new int[]{R.id.actApps, R.id.actInputs, R.id.actGame, R.id.actWall, R.id.actSettings, R.id.actRecent,
-                R.id.actSleep, R.id.contTile}) {
-            View v0 = findViewById(id);
-            if (v0 == null) continue;
-            v0.setOnFocusChangeListener((v, f) -> zoom(v, f, zoom));
-            if (!(v0 instanceof TextView)) continue;
-            TextView tv = (TextView) v0;
-            if (tv.getCompoundDrawablesRelative()[0] == null || tv.getText().length() == 0) continue; // icon-only or icon-over-label
-            // pull the icon in next to the centered label, whenever the button's width is (re)known
-            tv.addOnLayoutChangeListener((v, l, t, r, bottom, ol, ot, or, ob) -> {
-                if (r - l == or - ol) return;
-                Drawable d = tv.getCompoundDrawablesRelative()[0];
-                float content = tv.getPaint().measureText(tv.getText().toString()) + d.getIntrinsicWidth() + tv.getCompoundDrawablePadding();
-                int pad = (int) Math.max(0, (r - l - content) / 2);
-                tv.post(() -> tv.setPaddingRelative(pad, 0, pad, 0));
-            });
-        }
 
         IntentFilter pf = new IntentFilter();
         pf.addAction(Intent.ACTION_PACKAGE_ADDED);
@@ -282,45 +219,44 @@ public class MainActivity extends Activity {
         pf.addDataScheme("package");
         registerReceiver(pkgReceiver, pf);
 
-        // HorizontalScrollView moves focus itself, so the system's focus "pop" never plays on the home rows; play it here.
-        home.getViewTreeObserver().addOnGlobalFocusChangeListener((old, now) -> {
-            if (dockLabel != null && now != null) // Dock layout: name of the focused app or tool above the dock
-                dockLabel.setText((now.getParent() == favRow && showNames()) || now.getParent() == favScroll().getParent() ? now.getContentDescription() : "");
-            if (old != null && now != null && old.getParent() == grid && now.getParent() == grid && old.getTop() != now.getTop()) // All apps: the ScrollView moves focus up/down itself, silently
-                now.playSoundEffect(now.getTop() > old.getTop() ? SoundEffectConstants.NAVIGATION_DOWN : SoundEffectConstants.NAVIGATION_UP);
-            if (old == null || now == null || old.getParent() != now.getParent()) return;
-            if (now.getParent() != favRow && now.getParent() != continueRow) return;
-            ViewGroup row = (ViewGroup) now.getParent();
-            now.playSoundEffect(row.indexOfChild(now) > row.indexOfChild(old)
-                    ? SoundEffectConstants.NAVIGATION_RIGHT : SoundEffectConstants.NAVIGATION_LEFT);
-        });
-
+        qClock.made(clockKind(), false);
+        refreshApps(); // the place of the clock depends on the apps
         applyStoredWallpaper();
-        refreshApps();
-        home.post(this::focusFirstFav); // after layout, or the window gives first focus to the Home pill
+        String keep = keepFocus;
+        keepFocus = null;
+        if (QuietSettings.kept()) settings.again(kept(keep));
+        else home.post(() -> { if (keep == null) qTop.last = null; restoreFocus(keep); followSun(true); }); // after layout, or the window gives first focus to a top button
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        updateGreeting();
+        front = true;
+        browse.resumed();
+        KeyService.front(this, true);
         updateNet();
-        updateTileInfo();
-        loadLastGame();
-        applyDark();
+        settings.refresh();
         registerReceiver(tick, new IntentFilter(Intent.ACTION_TIME_TICK));
-        refreshWeather();
-        loadContinue();
+        refreshWeather(true);
+        weatherScene();
+        fetchPhotos();
         checkDaily();
         autoCheckUpdate();
-        String want = prefs.getString("layout", "dock"); // Setup may have changed it
-        if (layoutName(want) == null) want = "classic";
-        if (!want.equals(layout)) recreate();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        slide.end(); // not in onPause: the Home button pauses this screen for a moment too, and then the slide just turns
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        front = false;
+        browse.paused();
+        if (!isChangingConfigurations()) weatherScene(); // a rebuilt screen goes on with the same scene
+        KeyService.front(this, false);
         endMove();
         unregisterReceiver(tick);
     }
@@ -329,6 +265,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         unregisterReceiver(pkgReceiver);
         bg.shutdownNow();
+        if (fading != null) fading.cancel();
         super.onDestroy();
     }
 
@@ -336,28 +273,67 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         // Home pressed while already home: reset to the home screen.
+        KeyService.homePressed();
+        if (settings.busy()) return; // an update is being downloaded: its window stays
         endMove();
-        closeOverlays();
-        ((View) favRow.getParent()).scrollTo(0, 0);
-        focusFirstFav();
+        if (!browse.home() && !slide.back()) { closeOverlays(); focusFirstFav(); } // from All apps: the same way back as Up and Back
+        testDay(intent);
+        testWeather(intent);
+        testTime(intent);
+        if (intent.hasExtra("time") || intent.hasExtra("weather")) ui.postDelayed(qClock::tick, 300);
     }
 
     @Override
     public void onBackPressed() {
-        if (moving != null) endMove();
-        else if (appsOverlay.getVisibility() == View.VISIBLE && openFolder != null) { renderGrid(null); focusFirst(grid); }
-        else if (controlOverlay.getVisibility() == View.VISIBLE && ccSection != null) showControl(null);
+        if (moving != null) { if (moveFrom >= 0) dropInApps(false); else cancelMove(); }
+        else if (slide.busy()) slide.back(); // on the way down it turns round, on the way up it is already going
+        else if (appsOverlay.getVisibility() == View.VISIBLE && openFolder != null) {
+            String was = "/" + openFolder;
+            renderGrid(null);
+            View tile = grid.getChildAt(gridKeys.indexOf(was));
+            if (tile != null) tile.requestFocus(); else focusFirst(grid);
+        } else if (settings.page != null) settings.back();
+        else if (slide.back()) return;
+        else if (settings.returns()) settings.back();
         else if (home.getVisibility() != View.VISIBLE) closeOverlays();
+        else if (backFresh && plainHome()) screensaver();
         // A launcher never finishes on Back.
+    }
+
+    /** Nothing open over Home, not even a menu that is still fading in. */
+    boolean plainHome() {
+        if (browse.on()) return false;
+        for (View v : overlays) if (v.getVisibility() == View.VISIBLE) return false;
+        return home.getVisibility() == View.VISIBLE;
+    }
+
+    /** Back from an app, a dialog or the screensaver. */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        unfocused = !hasFocus;
+        weatherScene();
+        if (!hasFocus) { browse.back(); return; }
+        homeAt = android.os.SystemClock.uptimeMillis();
+        followSun(true);
+        settings.waiting();
     }
 
     // ---------- apps ----------
 
     void refreshApps() {
+        if (slide.busy()) { slide.late = true; return; } // the pictures stand still during the slide
+        if (moveFrom >= 0) endMove(); // the list is about to be rebuilt
         if (appsDirty) { loadApps(); appsDirty = false; }
+        if (moving != null && !apps.containsKey(moving)) endMove(); // it was just removed
+        List<App> first = new ArrayList<>();
+        for (String p : favs()) if (apps.containsKey(p)) first.add(apps.get(p));
+        icons.now(first);
+        java.util.LinkedHashSet<App> all = new java.util.LinkedHashSet<>(first);
+        all.addAll(sorted);
+        icons.make(all);
         renderFavs(-1);
-        updateTileInfo();
-        if (appsOverlay.getVisibility() == View.VISIBLE) renderGrid(openFolder);
+        if (appsOverlay.getVisibility() == View.VISIBLE) rebuildGrid();
     }
 
     void loadApps() {
@@ -367,39 +343,20 @@ public class MainActivity extends Activity {
             Intent q = new Intent(Intent.ACTION_MAIN).addCategory(cat);
             for (ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
                 String p = ri.activityInfo.packageName;
-                boolean game = p.equals(getPackageName());
-                if (game) {
-                    if (!ri.activityInfo.name.endsWith(".GameBootActivity")) continue;
-                    p = GAME;
-                }
+                if (p.equals(getPackageName())) continue; // not itself
                 if (apps.containsKey(p)) continue;
                 App a = new App();
                 a.pkg = p;
+                a.dir = String.valueOf(ri.activityInfo.applicationInfo.sourceDir);
                 a.label = ri.loadLabel(pm).toString();
-                a.art = sharpBanner(ri, pm);
-                a.banner = a.art != null;
-                if (!a.banner) a.art = ri.loadIcon(pm);
-                if (p.equals(TIZENTUBE)) { // wears the stock YouTube tile
-                    try { Drawable yt = pm.getApplicationBanner(YOUTUBE); if (yt != null) { a.art = yt; a.banner = true; } } catch (Exception e) { /* keep its own */ }
-                }
+                a.from = ri;
+                a.info = ri.activityInfo;
                 apps.put(p, a);
             }
         }
         sorted = new ArrayList<>(apps.values());
         sorted.sort((x, y) -> x.pkg.equals(PLAY_STORE) ? -1 : y.pkg.equals(PLAY_STORE) ? 1
                 : x.label.compareToIgnoreCase(y.label));
-    }
-
-    /** The app's banner from its xxhdpi bucket (if it ships one) rather than the one nearest the TV's density: scaling down stays crisp where scaling up goes soft. */
-    Drawable sharpBanner(ResolveInfo ri, PackageManager pm) {
-        try {
-            int id = ri.activityInfo.getBannerResource();
-            if (id != 0) {
-                Drawable d = pm.getResourcesForApplication(ri.activityInfo.applicationInfo).getDrawableForDensity(id, android.util.DisplayMetrics.DENSITY_XXHIGH, null);
-                if (d != null) return d;
-            }
-        } catch (Exception e) { /* fall back to the stock lookup */ }
-        return ri.activityInfo.loadBanner(pm);
     }
 
     List<String> favs() {
@@ -411,176 +368,89 @@ public class MainActivity extends Activity {
     void saveFavs(List<String> f) { prefs.edit().putString("favs", TextUtils.join(",", f)).apply(); }
 
     void renderFavs(int focusIndex) {
-        favRow.removeAllViews();
-        int[] fill = fillTile();
-        int[] sz = fill != null ? fill : favTile();
-        float s = fill != null ? sz[1] / 54f : iconScale(); // the dock's tiles are 54dp tall at 100%
-        for (String p : favs()) {
-            App a = apps.get(p);
-            if (a == null) continue;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(sz[0]), px(sz[1]));
-            lp.setMarginEnd(px(sz[2]));
-            View t = tile(a, s, true);
-            if (p.equals(moving)) t.setForeground(movingRing());
-            favRow.addView(t, lp);
-        }
-        if (focusIndex >= 0 && favRow.getChildCount() > 0)
-            favRow.getChildAt(Math.min(focusIndex, favRow.getChildCount() - 1)).requestFocus();
-        liftDockLabel(); // the dock's height follows its tiles
+        List<App> on = new ArrayList<>();
+        for (String p : favs()) if (apps.containsKey(p)) on.add(apps.get(p));
+        qRow.names = showNames();
+        qRow.fill(on, this::quietItem);
+        if (focusIndex >= 0 && !on.isEmpty()) favRow.getChildAt(Math.min(focusIndex, on.size() - 1)).requestFocus();
+        placeClock();
     }
 
-    /** All apps (Play Store first, then folders, then the rest), or the apps of one folder. */
+    /** All apps in their order, or the apps of one folder. */
     void renderGrid(String folder) {
         openFolder = folder;
-        grid.setColumnCount(Math.max(2, (int) ((getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density - 96) / (124 * iconScale() + 14))));
         appsTitle.setText(folder == null ? "All apps" : folder);
         grid.removeAllViews();
+        gridKeys.clear();
         JSONObject fs = folders();
-        if (folder != null) {
-            for (App a : folderApps(fs, folder)) addGrid(tile(a, iconScale()));
-            return;
-        }
-        App store = apps.get(PLAY_STORE);
-        if (store != null) addGrid(tile(store, iconScale()));
+        if (folder == null) gridKeys.addAll(mainKeys(fs));
+        else for (App a : folderApps(fs, folder)) gridKeys.add(a.pkg);
+        int n = folder == null ? apps.size() : gridKeys.size();
+        qGrid.count = n == 1 ? "1 app" : n + " apps";
+        appsHint.setText(appsTip());
+        for (String k : gridKeys) grid.addView(quietTile(k, fs));
+    }
+
+    /** Draws the open list again with the focus still on the same tile, or on the one that took its place. */
+    void rebuildGrid() {
+        int i = grid.indexOfChild(grid.getFocusedChild());
+        String key = i < 0 ? null : gridKeys.get(i);
+        renderGrid(openFolder);
+        if (gridKeys.contains(key)) i = gridKeys.indexOf(key);
+        if (i >= 0 && !gridKeys.isEmpty()) grid.getChildAt(Math.min(i, gridKeys.size() - 1)).requestFocus();
+    }
+
+    /** The main list: the user's own order when there is one, with new apps at the end. Else Play Store first, then folders, then A to Z. */
+    List<String> mainKeys(JSONObject fs) {
+        List<String> std = new ArrayList<>();
+        if (apps.containsKey(PLAY_STORE)) std.add(PLAY_STORE);
         for (Iterator<String> it = fs.keys(); it.hasNext(); ) {
             String n = it.next();
-            List<App> in = folderApps(fs, n);
-            if (!in.isEmpty()) addGrid(folderTile(n, in, iconScale()));
+            if (!folderApps(fs, n).isEmpty()) std.add("/" + n);
         }
         for (App a : sorted)
-            if (!a.pkg.equals(PLAY_STORE) && folderOf(fs, a.pkg) == null) addGrid(tile(a, iconScale()));
+            if (!a.pkg.equals(PLAY_STORE) && folderOf(fs, a.pkg) == null) std.add(a.pkg);
+        List<String> own = order();
+        if (own == null) return std;
+        List<String> fresh = new ArrayList<>(std);
+        fresh.removeAll(own);
+        if (!fresh.isEmpty()) { own.addAll(fresh); saveOrder(own); } // from now on they have a place too
+        own.retainAll(std); // a removed app leaves no gap; its place stays saved, as an app is also gone for a moment while it updates
+        return own;
     }
 
-    void addGrid(View v) {
-        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-        lp.width = px(Math.round(124 * iconScale()));
-        lp.height = px(Math.round(70 * iconScale()));
-        lp.setMargins(px(7), px(7), px(7), px(7));
-        grid.addView(v, lp);
+    /** The user's own order of the main Apps list, or null. */
+    List<String> order() {
+        String s = prefs.getString("order", null);
+        if (s == null) return null;
+        try { return strings(new JSONArray(s)); } catch (Exception e) { return null; }
     }
 
-    FrameLayout baseTile(CharSequence desc) {
-        FrameLayout f = new FrameLayout(this);
-        f.setFocusable(true);
-        f.setBackgroundResource(R.drawable.tile_bg);
-        f.setForeground(getDrawable(R.drawable.tile_focus));
-        f.setClipToOutline(true);
-        f.setContentDescription(desc);
-        f.setOnFocusChangeListener((v, has) -> zoom(v, has, 1.12f));
-        return f;
+    void saveOrder(List<String> keys) { prefs.edit().putString("order", new JSONArray(keys).toString()).apply(); }
+
+    static List<String> strings(JSONArray a) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; a != null && i < a.length(); i++) if (!out.contains(a.optString(i))) out.add(a.optString(i));
+        return out;
     }
 
-    Drawable copy(Drawable d) {
-        return d.getConstantState() != null ? d.getConstantState().newDrawable(getResources()) : d;
-    }
-
-    /** Dark mode: a darker shade on app art (not see-through, so the glass behind stays as it is). */
-    void shade(ImageView iv) {
-        if (darkOn) iv.setColorFilter(0xFFE8E8E8, android.graphics.PorterDuff.Mode.MULTIPLY);
-    }
-
-    View tile(App a) { return tile(a, 1f); }
-
-    View tile(App a, float s) { return tile(a, s, false); }
-
-    /** home = a tile of the Home row: its name shows only while it is focused, and only if "Show app name" is on (Icons). */
-    View tile(App a, float s, boolean home) {
-        FrameLayout f = baseTile(a.label);
-        TextView name = null;
-        if (a.banner) {
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setImageDrawable(copy(a.art));
-            shade(iv);
-            f.addView(iv, new FrameLayout.LayoutParams(-1, -1));
-            if (home && showNames()) { // banners carry no name of their own: lay it over the bottom edge
-                name = label(a.label, Math.round(10 * s));
-                name.setBackgroundResource(R.drawable.scrim_bottom);
-                name.setGravity(Gravity.CENTER);
-                f.addView(name, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-            }
-        } else {
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(Gravity.CENTER);
-            ImageView iv = new ImageView(this);
-            iv.setImageDrawable(copy(a.art));
-            shade(iv);
-            col.addView(iv, new LinearLayout.LayoutParams(px(Math.round(30 * s)), px(Math.round(30 * s))));
-            if (!home || showNames()) {
-                name = label(a.label, Math.round(10 * s));
-                col.addView(name, new LinearLayout.LayoutParams(-2, -2));
-            }
-            f.addView(col, new FrameLayout.LayoutParams(-1, -1));
-        }
-        if (home && name != null) {
-            TextView n = name;
-            n.setVisibility(View.INVISIBLE);
-            f.setOnFocusChangeListener((v, has) -> { zoom(v, has, 1.12f); n.setVisibility(has ? View.VISIBLE : View.INVISIBLE); });
-        }
-        f.setOnClickListener(v -> launch(a.pkg));
-        f.setOnLongClickListener(v -> { appMenu(a); return true; });
-        f.setOnKeyListener((v, k, e) -> {
-            if (home && layout.equals("dock") && k == KeyEvent.KEYCODE_DPAD_DOWN) { // Dock: Down from the apps opens All apps
-                if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) showApps();
-                return true;
-            }
-            if (k == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_UP) { appMenu(a); return true; }
-            return false;
+    void folderMenu(String name) {
+        List<String> opts = new ArrayList<>();
+        orderOptions(opts);
+        opts.add("Delete folder (apps stay installed)");
+        choose(null, name, opts, w -> {
+            if (orderOption(opts.get(w), "/" + name)) return;
+            JSONObject fs = folders();
+            fs.remove(name);
+            saveFolders(fs);
+            renderGrid(null);
+            focusFirst(grid);
         });
-        return f;
     }
 
-    View folderTile(String name, List<App> in, float s) {
-        FrameLayout f = baseTile(name);
-        GridLayout g = new GridLayout(this);
-        g.setColumnCount(2);
-        for (int i = 0; i < Math.min(4, in.size()); i++) {
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(in.get(i).banner ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
-            iv.setImageDrawable(copy(in.get(i).art));
-            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-            lp.width = px(Math.round(44 * s));
-            lp.height = px(Math.round(22 * s));
-            lp.setMargins(px(2), px(2), px(2), px(2));
-            g.addView(iv, lp);
-        }
-        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL | Gravity.TOP);
-        glp.topMargin = px(4);
-        f.addView(g, glp);
-        TextView tv = label(name, Math.round(10 * s));
-        tv.setGravity(Gravity.CENTER);
-        f.addView(tv, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        GradientDrawable bgd = new GradientDrawable();
-        bgd.setColor(0xFF2A3040);
-        bgd.setCornerRadius(px(12));
-        f.setBackground(bgd);
-        f.setOnClickListener(v -> { renderGrid(name); focusFirst(grid); });
-        View.OnLongClickListener menu = v -> {
-            dialog().setTitle(name).setItems(new String[]{"Delete folder (apps stay installed)"}, (d, w) -> {
-                JSONObject fs = folders();
-                fs.remove(name);
-                saveFolders(fs);
-                renderGrid(null);
-                focusFirst(grid);
-            }).show();
-            return true;
-        };
-        f.setOnLongClickListener(menu);
-        f.setOnKeyListener((v, k, e) -> k == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_UP && menu.onLongClick(v));
-        return f;
-    }
-
-    TextView label(CharSequence text, int sp) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(sp);
-        tv.setSingleLine(true);
-        tv.setEllipsize(TextUtils.TruncateAt.END);
-        tv.setShadowLayer(6, 0, 1, 0xCC000000);
-        tv.setPadding(px(6), px(3), px(6), px(3));
-        return tv;
+    /** A menu: a title and a list to pick from. With the picture of the app before its name. */
+    void choose(App a, String title, List<String> opts, java.util.function.IntConsumer pick) {
+        QuietMenu.show(this, q, icons, a, title, null, null, opts, 0, pick);
     }
 
     void appMenu(App a) {
@@ -590,9 +460,12 @@ public class MainActivity extends Activity {
         List<String> opts = new ArrayList<>();
         opts.add(idx >= 0 ? "Remove from Home" : "Add to Home");
         if (idx >= 0 && f.size() > 1) opts.add("Move on Home");
+        orderOptions(opts);
         opts.add(inFolder ? "Remove from folder" : "Add to folder…");
-        if (!GAME.equals(a.pkg)) { opts.add("App info"); opts.add("Uninstall"); }
-        dialog().setTitle(a.label).setItems(opts.toArray(new String[0]), (dlg, w) -> {
+        opts.add("App info");
+        opts.add("Uninstall");
+        choose(a, a.label, opts, w -> {
+            if (orderOption(opts.get(w), a.pkg)) return;
             switch (opts.get(w)) {
                 case "Remove from Home": f.remove(idx); saveFavs(f); renderFavs(-1); break;
                 case "Add to Home": f.add(a.pkg); saveFavs(f); renderFavs(-1); toast(a.label + " added to Home"); break;
@@ -602,31 +475,37 @@ public class MainActivity extends Activity {
                 case "App info": start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.pkg))); break;
                 case "Uninstall": start(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + a.pkg))); break;
             }
-        }).show();
+        });
     }
 
-    GradientDrawable movingRing() {
-        GradientDrawable g = new GradientDrawable();
-        g.setStroke(px(4), 0xFF4FA3FF);
-        g.setCornerRadius(px(12));
-        return g;
-    }
-
-    /** Home row reorder: the app lifts out (blue ring) and follows left/right until OK or Back drops it. */
+    /** Home row reorder: the app lifts out and follows left/right until OK or Back drops it. */
     void startMove(App a) {
         moving = a.pkg;
+        favsBefore = TextUtils.join(",", favs());
         if (home.getVisibility() != View.VISIBLE) closeOverlays(false);
-        setText(homeHint, "◀ ▶  move " + a.label + "   ·   OK to drop it here");
-        if (homeHint != null) homeHint.setVisibility(View.VISIBLE); // this one is instructions, not a tip
+        homeHint.setText("◀ ▶  move " + a.label + "   ·   OK to drop it here   ·   Back to cancel");
+        qRow.moving = moving;
+        homeHint.setVisibility(showHints() ? View.VISIBLE : View.GONE);
         renderFavs(shown(favs(), favs().indexOf(a.pkg)));
     }
 
     void endMove() {
         if (moving == null) return;
+        if (moveFrom >= 0) { dropInApps(true); return; }
         String p = moving;
         moving = null;
-        setText(homeHint, HOME_HINT);
+        homeHint.setText(HOME_HINT);
         applyHints();
+        qRow.moving = null;
+        qRow.aim(QuietRow.SWAP);
+    }
+
+    /** Back: the app goes back to where it was. */
+    void cancelMove() {
+        String p = moving;
+        endMove();
+        if (favsBefore.equals(TextUtils.join(",", favs()))) return;
+        saveFavs(favsBefore.isEmpty() ? new ArrayList<>() : new ArrayList<>(Arrays.asList(favsBefore.split(","))));
         renderFavs(shown(favs(), favs().indexOf(p)));
     }
 
@@ -635,10 +514,104 @@ public class MainActivity extends Activity {
         int i = f.indexOf(moving), j = i + dir;
         while (j >= 0 && j < f.size() && !apps.containsKey(f.get(j))) j += dir; // skip uninstalled packages
         if (i < 0 || j < 0 || j >= f.size()) return;
+        int at = shown(f, i);
         f.remove(i);
         f.add(j, moving);
         saveFavs(f);
-        renderFavs(shown(f, j));
+        if (shown(f, j) != at) qRow.swap(at, at + dir);
+    }
+
+    // The same in Apps, for the main list and inside a folder: a tile is a key of gridKeys, and all four arrows move it.
+
+    void orderOptions(List<String> opts) {
+        if (appsOverlay.getVisibility() != View.VISIBLE || gridKeys.size() < 2) return;
+        opts.add("Move in Apps");
+        if (openFolder == null ? order() != null : !byName(gridKeys).equals(gridKeys)) opts.add("Sort A to Z");
+    }
+
+    boolean orderOption(String opt, String key) {
+        if (opt.equals("Move in Apps")) startMoveInApps(key);
+        else if (opt.equals("Sort A to Z")) {
+            String title = openFolder == null ? "Sort Apps A to Z?" : "Sort " + openFolder + " A to Z?";
+            String text = "Your own order " + (openFolder == null ? "in Apps" : "in this folder") + " will be lost. Home stays as it is.";
+            QuietMenu.show(this, q, icons, null, title, text, null, Arrays.asList("Sort", "Cancel"), 1, w -> { if (w == 0) sortApps(); });
+        } else return false;
+        return true;
+    }
+
+    void startMoveInApps(String key) {
+        int i = gridKeys.indexOf(key);
+        View t = i < 0 ? null : grid.getChildAt(i);
+        if (t == null) return;
+        moving = key;
+        moveFrom = i;
+        qGrid.moving = key;
+        t.requestFocus();
+        appsHint.setText("◀ ▶ ▲ ▼  move " + t.getContentDescription() + "   ·   OK to drop it here   ·   Back to cancel");
+        appsHint.setTextColor(q.text);
+        qGrid.aim(140);
+    }
+
+    void moveInApps(int code) {
+        int cols = QuietGrid.COLS, last = gridKeys.size() - 1, i = gridKeys.indexOf(moving);
+        int j = code == KeyEvent.KEYCODE_DPAD_LEFT ? i - 1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? i + 1
+                : code == KeyEvent.KEYCODE_DPAD_UP ? i - cols : i + cols;
+        if (code == KeyEvent.KEYCODE_DPAD_DOWN && j > last && i / cols < last / cols) j = last; // the last row is shorter
+        if (i >= 0 && j >= 0 && j <= last) shiftTile(i, j);
+    }
+
+    /** Moves tile i to place j by moving the tiles between around it, so it never loses focus. */
+    void shiftTile(int i, int j) {
+        for (int step = j > i ? 1 : -1; i != j; i += step) {
+            qGrid.swap(i, i + step);
+            java.util.Collections.swap(gridKeys, i, i + step);
+        }
+    }
+
+    /** OK keeps the new place, Back puts the tile back where it was. */
+    void dropInApps(boolean keep) {
+        String key = moving;
+        int from = moveFrom, i = gridKeys.indexOf(key);
+        moving = null;
+        moveFrom = -1;
+        appsHint.setText(appsTip());
+        appsHint.setTextColor(q.sub);
+        qGrid.moving = null;
+        qGrid.aim(140);
+        if (i < 0 || grid.getChildAt(i) == null) return;
+        if (i == from) return;
+        if (!keep) { shiftTile(i, from); return; }
+        JSONObject fs = folders();
+        List<String> all = openFolder == null ? order() : strings(fs.optJSONArray(openFolder));
+        if (all == null) all = new ArrayList<>(gridKeys);
+        all.remove(key); // next to its new neighbor, so apps that are not here now keep their place
+        all.add(i > 0 ? all.indexOf(gridKeys.get(i - 1)) + 1 : Math.max(0, all.indexOf(gridKeys.get(1))), key);
+        if (openFolder == null) saveOrder(all);
+        else saveFolder(fs, openFolder, all);
+    }
+
+    void saveFolder(JSONObject fs, String name, List<String> pkgs) {
+        try { fs.put(name, new JSONArray(pkgs)); } catch (Exception e) { return; }
+        saveFolders(fs);
+    }
+
+    /** Back to the standard order; inside a folder, its apps by name. */
+    void sortApps() {
+        if (openFolder == null) prefs.edit().remove("order").apply();
+        else {
+            JSONObject fs = folders();
+            saveFolder(fs, openFolder, byName(strings(fs.optJSONArray(openFolder))));
+        }
+        rebuildGrid();
+    }
+
+    List<String> byName(List<String> pkgs) {
+        List<String> l = new ArrayList<>(pkgs);
+        l.sort((x, y) -> {
+            App a = apps.get(x), b = apps.get(y);
+            return a == null || b == null ? Boolean.compare(a == null, b == null) : a.label.compareToIgnoreCase(b.label);
+        });
+        return l;
     }
 
     /** Position in the favorites row, which skips uninstalled packages. */
@@ -699,20 +672,23 @@ public class MainActivity extends Activity {
         List<String> names = new ArrayList<>();
         for (Iterator<String> it = folders().keys(); it.hasNext(); ) names.add(it.next());
         names.add("New folder…");
-        dialog().setTitle("Add " + a.label + " to").setItems(names.toArray(new String[0]), (d, w) -> {
+        choose(null, "Add " + a.label + " to", names, w -> {
             if (w < names.size() - 1) { moveToFolder(a.pkg, names.get(w)); return; }
             EditText et = new EditText(this);
             et.setSingleLine(true);
             et.setHint("Folder name");
-            dialog().setTitle("New folder").setView(et).setPositiveButton("Create", (d2, w2) -> {
+            if (darkOn) Dark.field(et);
+            Runnable create = () -> {
                 String n = et.getText().toString().trim();
                 if (!n.isEmpty()) moveToFolder(a.pkg, n);
-            }).show();
-        }).show();
+            };
+            et.setTextColor(q.text);
+            et.setHintTextColor(q.sub);
+            QuietMenu.show(this, q, icons, null, "New folder", null, et, Arrays.asList("Create"), 0, x -> create.run());
+        });
     }
 
     void launch(String pkg) {
-        if (GAME.equals(pkg)) { startGame(); return; }
         PackageManager pm = getPackageManager();
         Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
         if (i == null) i = pm.getLaunchIntentForPackage(pkg);
@@ -723,6 +699,107 @@ public class MainActivity extends Activity {
     void start(Intent i) {
         try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
         catch (Exception e) { toast("Not available on this TV"); }
+    }
+
+    // ---------- the looks ----------
+
+    /** What the views draw with, and the lines of text at their places (design.md, "Quiet"; pixels of a 1920 wide screen). */
+    void quietSetup() {
+        q = new Quiet(this, darkOn);
+        qRow = findViewById(R.id.favRow);
+        qTop = findViewById(R.id.qTop);
+        qGrid = findViewById(R.id.grid);
+        qClock = findViewById(R.id.qClock);
+        icons = new RoundIcons(this, bg, ui, () -> { qRow.invalidate(); qGrid.invalidate(); });
+        qRow.use(q, icons, qTop);
+        qTop.use(q, qRow);
+        qGrid.use(q, icons);
+        qClock.use(q, () -> loading > 0 || fading != null, () -> qTop.left());
+        homeLook = new HomeShade(q);
+        homeShade.setBackground(homeLook);
+        dim.forceHasOverlappingRendering(false); // one even color each: they fade without a layer of their own
+        homeShade.forceHasOverlappingRendering(false);
+        slide = new QuietSlide(this);
+        browse = findViewById(R.id.browse);
+        browse.use(this);
+        qBox(browse, 360, 930, 1200, 130);
+        qBox(qRow, 0, 795, 1920, 240);
+        qBox(qTop, 0, 0, 1920, 200);
+        qText(appsTitle, 84, 52, 300, q.text);
+        qText(appsHint, 142, 28, 400, q.sub);
+        qText(findViewById(R.id.homeHint), 1022, 28, 500, q.text);
+    }
+
+    /** Wallpaper and the settings window (design.md, "Quiet", part 11). */
+    void quietOver() {
+        settings = new QuietSettings(this);
+        TextView title = findViewById(R.id.wallTitle), credit = findViewById(R.id.wallCredit);
+        qText(title, 672, 52, 300, q.text);
+        QuietTile.shadow(title, q);
+        qBox(findViewById(R.id.wallStrip), 0, 734, 1920, QuietTile.H);
+        wallRow.setPadding(Math.round(86 * q.u), 0, Math.round(86 * q.u), 0);
+        qText(credit, 0, 28, 400, q.text);
+        qBox(credit, 72, 998, 1776, 56);
+        credit.getLayoutParams().width = FrameLayout.LayoutParams.WRAP_CONTENT;
+        credit.setMaxWidth(Math.round(1776 * q.u));
+        credit.setPadding(Math.round(24 * q.u), 0, Math.round(24 * q.u), 0);
+        credit.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused}, {}}, new int[]{q.nameOn, q.text}));
+        credit.setBackground(QuietMenu.row(q));
+        credit.setDefaultFocusHighlightEnabled(false);
+        QuietTile.shadow(credit, q);
+        android.graphics.drawable.ShapeDrawable shade = new android.graphics.drawable.ShapeDrawable(new android.graphics.drawable.shapes.RectShape()); // so the picture you choose is seen
+        shade.setShaderFactory(new android.graphics.drawable.ShapeDrawable.ShaderFactory() {
+            @Override public Shader resize(int w, int h) {
+                return new android.graphics.LinearGradient(0, 0, 0, h, new int[]{0x0004060A, 0x0004060A, 0xD104060A, 0xD104060A}, new float[]{0, .45f, .78f, 1}, Shader.TileMode.CLAMP);
+            }
+        });
+        wallOverlay.setBackground(shade);
+    }
+
+    void qBox(View v, float x, float y, float w, float h) {
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(Math.round(w * q.u), Math.round(h * q.u), Gravity.TOP | Gravity.LEFT);
+        p.leftMargin = Math.round(x * q.u);
+        p.topMargin = Math.round(y * q.u);
+        v.setLayoutParams(p);
+    }
+
+    /** One line of text with its middle at y. */
+    void qText(TextView t, float y, float size, int weight, int color) {
+        qBox(t, 96, y - 40, 1728, 80);
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size * q.ts);
+        t.setTypeface(Quiet.font(weight));
+        t.setTextColor(color);
+    }
+
+    CharSequence appsTip() { return openFolder == null ? appsTip : "Folder. Press Back for all apps"; }
+
+    /** An app of the Home row. */
+    QuietRow.Item quietItem(App a) {
+        QuietRow.Item v = new QuietRow.Item(this, a.pkg, a.label);
+        keys(v, () -> launch(a.pkg), () -> appMenu(a));
+        return v;
+    }
+
+    View quietTile(String key, JSONObject fs) {
+        App a = apps.get(key);
+        QuietGrid.Item v = new QuietGrid.Item(this, key, a != null ? a.label : key.substring(1));
+        if (a != null) { keys(v, () -> launch(a.pkg), () -> appMenu(a)); return v; }
+        List<App> in = folderApps(fs, v.name);
+        v.inside = new String[Math.min(4, in.size())];
+        for (int i = 0; i < v.inside.length; i++) v.inside[i] = in.get(i).pkg;
+        keys(v, () -> { renderGrid(v.name); qGrid.toTop(); focusFirst(grid); }, () -> folderMenu(v.name));
+        return v;
+    }
+
+    /** OK opens; holding OK, or Menu, shows the menu. */
+    void keys(View v, Runnable open, Runnable menu) {
+        v.setOnClickListener(x -> open.run());
+        v.setOnLongClickListener(x -> { menu.run(); return true; });
+        v.setOnKeyListener((x, k, e) -> {
+            if (k != KeyEvent.KEYCODE_MENU || e.getAction() != KeyEvent.ACTION_UP) return false;
+            menu.run();
+            return true;
+        });
     }
 
     // ---------- overlays ----------
@@ -738,112 +815,94 @@ public class MainActivity extends Activity {
                 if (cancelled) return;
                 v.setVisibility(hidden);
                 if (v == appsOverlay) grid.removeAllViews(); // free hidden tiles
-                else if (v == recentOverlay) recentRow.removeAllViews();
+                else if (v == controlOverlay) ((QuietPanel) v).clear();
+                else if (v == wallOverlay) wallRow.removeAllViews();
             }
         }).start();
     }
 
-    void showOverlay(View o, boolean blur) {
+    void showOverlay(View o) {
+        browse.back();
+        slide.off();
         boolean fresh = o.getVisibility() != View.VISIBLE;
         for (View v : overlays) if (v != o && v.getVisibility() == View.VISIBLE) fadeOut(v, View.GONE);
-        if (home.getVisibility() == View.VISIBLE) fadeOut(home, View.INVISIBLE);
-        header.setVisibility(o == appsOverlay || o == recentOverlay ? View.VISIBLE : View.GONE);
+        if (home.getVisibility() == View.VISIBLE) {
+            opener = getCurrentFocus();
+            fadeOut(home, View.INVISIBLE);
+        }
+        shown = o;
+        if (o != controlOverlay) settings.closed();
+        dim.setBackgroundColor(menuShade());
         o.animate().cancel();
-        if (fresh) { o.setAlpha(0f); o.setTranslationY(px(14)); }
+        if (fresh) {
+            o.setAlpha(0f);
+            if (o == controlOverlay) o.setTranslationX(24 * q.u); // from the right
+            else if (o != wallOverlay) o.setTranslationY(px(14)); // Wallpaper has its own shade, which must reach the edge
+        }
         o.setVisibility(View.VISIBLE);
-        if (!darkOn) dim.animate().alpha(1f).setDuration(200).start();
-        o.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(new DecelerateInterpolator()).withLayer().setListener(null).start();
-        if (Build.VERSION.SDK_INT >= 31)
-            wall.setRenderEffect(blur ? RenderEffect.createBlurEffect(px(18), px(18), Shader.TileMode.CLAMP) : null);
+        dim.animate().alpha(1f).setDuration(200).start();
+        o.animate().alpha(1f).translationX(0f).translationY(0f).setDuration(200).setInterpolator(new DecelerateInterpolator()).withLayer().setListener(null).start();
+        weatherScene();
+    }
+
+    /** The color between the picture and the open menu. */
+    int menuShade() {
+        if (shown == null) return OVERLAY_DIM;
+        if (shown == wallOverlay || shown == controlOverlay && "panel".equals(settings.page)) return 0; // the picture shows what is being chosen
+        return shown == controlOverlay ? 0x59000000 : darkOn ? 0x8006090E : 0x9906090E;
     }
 
     void closeOverlays() { closeOverlays(true); }
 
     void closeOverlays(boolean refocus) {
+        browse.back();
+        slide.off();
         boolean wasOpen = home.getVisibility() != View.VISIBLE || home.getAlpha() < 1f;
+        shown = null;
+        settings.closed();
         for (View v : overlays) if (v.getVisibility() == View.VISIBLE) fadeOut(v, View.GONE);
         home.animate().cancel();
         home.setVisibility(View.VISIBLE);
         if (wasOpen) {
+            scene.hide(); // it is a part of Home, which fades in first
+            homeAt = android.os.SystemClock.uptimeMillis();
             home.setAlpha(0f);
             home.animate().alpha(1f).setDuration(200).withLayer().setListener(null).start();
         }
-        header.setVisibility(View.VISIBLE);
-        if (!darkOn) dim.animate().alpha(0f).setDuration(200).start();
-        if (Build.VERSION.SDK_INT >= 31) wall.setRenderEffect(null);
+        dim.animate().alpha(0f).setDuration(200).start();
         openFolder = null;
-        if (wasOpen && refocus) focusFirstFav();
+        if (wasOpen && refocus) wayBack().requestFocus();
+        if (wasOpen) ui.postDelayed(() -> { followSun(true); weatherScene(); settings.waiting(); }, 250); // once the menu has faded out
     }
 
     void focusFirst(ViewGroup g) { if (g.getChildCount() > 0) g.getChildAt(0).requestFocus(); }
 
     void focusFirstFav() {
         if (favRow.getChildCount() > 0) favRow.getChildAt(0).requestFocus();
-        else {
-            View first = home; // the first dock tool still shown
-            for (int id : new int[]{R.id.actApps, R.id.actInputs, R.id.actGame, R.id.actRecent}) {
-                View a = findViewById(id);
-                if (a != null && a.getVisibility() == View.VISIBLE) { first = a; break; }
-            }
-            first.requestFocus();
-        }
+        else qTop.back().requestFocus();
+    }
+
+    /** Where Home goes on after a menu: what was selected there, else the app that took its place, else the top button used last. */
+    View wayBack() {
+        if (opener != null && opener.isAttachedToWindow()) return opener;
+        View v = qRow.back();
+        return v != null ? v : qTop.back();
     }
 
     void showApps() {
         renderGrid(null);
-        showOverlay(appsOverlay, false);
-        ((View) grid.getParent()).scrollTo(0, 0);
+        showOverlay(appsOverlay);
+        qGrid.toTop();
         focusFirst(grid);
     }
 
-    // ---------- recent apps ----------
-
-    void showRecent() {
-        recentRow.removeAllViews();
-        long now = System.currentTimeMillis();
-        Map<String, Long> last = new HashMap<>();
-        UsageStatsManager um = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
-        List<UsageStats> stats = um == null ? null : um.queryUsageStats(UsageStatsManager.INTERVAL_BEST, now - 3 * 86_400_000L, now);
-        if (stats != null) for (UsageStats u : stats)
-            if (apps.containsKey(u.getPackageName()) && u.getLastTimeUsed() > 0)
-                last.merge(u.getPackageName(), u.getLastTimeUsed(), Math::max);
-        List<String> order = new ArrayList<>(last.keySet());
-        order.sort((x, y) -> Long.compare(last.get(y), last.get(x)));
-        for (String p : order.subList(0, Math.min(12, order.size()))) recentRow.addView(recentCard(apps.get(p)));
-        recentHint.setText(order.isEmpty() ? "No recent apps yet" : "Hold OK on an app to close it  ·  OK to open");
-        updateRam();
-        showOverlay(recentOverlay, false);
-        if (recentRow.getChildCount() > 0) ((ViewGroup) recentRow.getChildAt(0)).getChildAt(1).requestFocus();
-        else findViewById(R.id.actOptimize).requestFocus();
+    void quietPlace(QuietTile t) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Math.round(QuietTile.W * q.u), Math.round(QuietTile.H * q.u));
+        lp.setMarginEnd(Math.round((QuietTile.STEP - QuietTile.W) * q.u));
+        t.setLayoutParams(lp);
     }
 
-    View recentCard(App a) {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setClipChildren(false);
-        TextView name = label(a.label, 13);
-        col.addView(name, new LinearLayout.LayoutParams(px(240), -2));
-        View t = tile(a);
-        t.setOnFocusChangeListener((v, has) -> zoom(v, has, 1.08f));
-        t.setOnLongClickListener(v -> { recentMenu(col, a); return true; });
-        t.setOnKeyListener((v, k, e) -> {
-            if (k == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_DOWN) { recentMenu(col, a); return true; }
-            return false;
-        });
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(px(240), px(135));
-        tlp.topMargin = px(4);
-        col.addView(t, tlp);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMarginEnd(px(20));
-        col.setLayoutParams(lp);
-        return col;
-    }
-
-    void recentMenu(View card, App a) {
-        dialog().setTitle(a.label).setItems(new String[]{"Close app", "More options…"}, (d, w) -> {
-            if (w == 0) closeApp(card, a); else appMenu(a);
-        }).show();
-    }
+    // ---------- memory and restart ----------
 
     long availMem() {
         ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
@@ -858,182 +917,89 @@ public class MainActivity extends Activity {
         for (String p : apps.keySet()) am.killBackgroundProcesses(p);
         toast("Optimizing…");
         ui.postDelayed(() -> {
-            updateRam();
             long freed = (availMem() - before) / 1_000_000;
             toast(freed > 20 ? "Freed " + freed + " MB" : "Memory is already clean");
         }, 1200);
     }
 
     void restartTv() {
-        dialog().setTitle("Restart the TV?").setMessage("Everything will close and the TV will start again.")
-                .setPositiveButton("Restart", (d, w) -> {
-                    if (KeyService.powerMenu()) toast("Choose Restart");
-                    else { toast("Turn on \"Bruce TV Home button\" in Accessibility to use Restart"); start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-                }).setNegativeButton("Cancel", null).show();
-    }
-
-    void closeApp(View card, App a) {
-        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-        am.killBackgroundProcesses(a.pkg);
-        int i = recentRow.indexOfChild(card);
-        card.animate().translationY(px(120)).alpha(0f).setDuration(180).withEndAction(() -> {
-            recentRow.removeView(card);
-            int n = recentRow.getChildCount();
-            if (n == 0) { recentHint.setText("No recent apps"); findViewById(R.id.actOptimize).requestFocus(); return; }
-            ((ViewGroup) recentRow.getChildAt(Math.min(i, n - 1))).getChildAt(1).requestFocus();
-        }).start();
-        ui.postDelayed(this::updateRam, 700);
-    }
-
-    void updateRam() {
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);
-        double used = (mi.totalMem - mi.availMem) / 1e9, total = mi.totalMem / 1e9;
-        ramText.setText(String.format(Locale.US, "RAM %.1f GB used of %.1f GB", used, total));
-        ramBar.setProgress((int) (100 * used / total));
+        String title = "Restart the TV?", text = "Everything will close and the TV will start again.";
+        Runnable go = () -> {
+            if (KeyService.powerMenu()) toast("Choose Restart");
+            else { toast("Turn on \"Bruce TV Home button\" in Accessibility to use Restart"); start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+        };
+        QuietMenu.show(this, q, icons, null, title, text, null, Arrays.asList("Restart", "Cancel"), 1, w -> { if (w == 0) go.run(); });
     }
 
     // ---------- control center ----------
 
-    String ccSection; // Control Center page: null = the list of sections
     static final String[][] CC_SECTIONS = { // key, title, what is inside
-            {"quick", "Quick actions", "Sleep · Inputs · All apps · Recent apps · Screensaver · Fire pit"},
+            {"quick", "Quick actions", "Sleep · Inputs · All apps · Screensaver · Fire pit"},
             {"net", "Network & sound", "Wi-Fi · Bluetooth · Sound"},
-            {"display", "Display & wallpaper", "Display · Dark mode · Wallpaper"},
-            {"home", "Home screen", "Layout · Button style · Icons · Clock"},
-            {"game", "Game Mode", "Stream your PC · Game Mode app"},
-            {"system", "System", "Settings · Setup · Updates"}};
-    static final int[] CC_ICONS = {R.drawable.ic_power, R.drawable.ic_wifi, R.drawable.ic_brightness, R.drawable.ic_home, R.drawable.ic_game, R.drawable.ic_settings};
+            {"display", "Display & wallpaper", "Display · Light and dark · Wallpaper"},
+            {"home", "Home screen", "App name · Tips · Inputs button"},
+            {"system", "System", "Settings · Setup · Updates · Restart · Memory"}};
+    static final int[] CC_ICONS = {R.drawable.ic_power, R.drawable.ic_wifi, R.drawable.ic_brightness, R.drawable.ic_home, R.drawable.ic_settings};
 
-    void showControl() { showControl(null); }
+    /** Control Center: the list of sections. */
+    void showControl() { settings.open(QuietSettings.LIST, null); }
 
-    /** Control Center: the list of sections (null), or one section's settings with a Back tile. */
-    void showControl(String section) {
-        String from = ccSection;
-        ccSection = section;
-        ccGrid.removeAllViews();
-        TextView title = findViewById(R.id.ccTitle);
-        int focus = 0;
-        if (section == null) {
-            title.setText("Control Center");
-            ccGrid.setColumnCount(1);
-            for (int i = 0; i < CC_SECTIONS.length; i++) {
-                String[] s = CC_SECTIONS[i];
-                ccTile(CC_ICONS[i], s[1], s[2], v -> showControl(s[0]), 478);
-                if (s[0].equals(from)) focus = i;
-            }
-        } else {
-            String name = section;
-            for (String[] s : CC_SECTIONS) if (s[0].equals(section)) name = s[1];
-            title.setText("Control Center  ›  " + name);
-            ccGrid.setColumnCount(3);
-            ccTile(0, "‹  Back", "Control Center", v -> showControl(null), 156);
-            ccSectionTiles(section);
-            focus = 1;
-        }
-        if (controlOverlay.getVisibility() != View.VISIBLE) showOverlay(controlOverlay, true);
-        if (ccGrid.getChildCount() > 0) ccGrid.getChildAt(Math.min(focus, ccGrid.getChildCount() - 1)).requestFocus();
+    String btName() {
+        try {
+            BluetoothAdapter ad = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
+            if (ad != null) return ad.isEnabled() ? "On" : "Off";
+        } catch (Exception ignored) { }
+        return "Unavailable";
     }
 
-    void ccSectionTiles(String section) {
-        switch (section) {
-            case "quick":
-                ccTile(R.drawable.ic_power, "Sleep", "Turn the TV off", v -> sleep());
-                ccTile(R.drawable.ic_input, "Inputs", "HDMI sources", v -> showInputs());
-                ccTile(R.drawable.ic_apps, "All apps", "Every app", v -> showApps());
-                ccTile(R.drawable.ic_recent, "Recent apps", "Switch or close", v -> showRecent());
-                ccTile(R.drawable.ic_tv, "Screensaver", "Start now", v -> screensaver());
-                ccTile(R.drawable.ic_fire, "Fire pit", "Cozy standby", v -> fireplace());
-                break;
-            case "net":
-                String bt = "Unavailable";
-                try {
-                    BluetoothAdapter ad = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
-                    if (ad != null) bt = ad.isEnabled() ? "On" : "Off";
-                } catch (Exception ignored) { }
-                ccTile(R.drawable.ic_wifi, "Wi-Fi", netName(), v -> start(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-                ccTile(R.drawable.ic_bt, "Bluetooth", bt, v -> start(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
-                ccTile(R.drawable.ic_sound, "Sound", "Audio settings", v -> start(new Intent(Settings.ACTION_SOUND_SETTINGS)));
-                break;
-            case "display":
-                ccTile(R.drawable.ic_brightness, "Display", "Backlight, color, contrast", v -> showDisplay());
-                ccTile(R.drawable.ic_moon, "Dark mode", darkLabel(), v -> {
-                    String next = darkMode().equals("auto") ? "on" : darkMode().equals("on") ? "off" : "auto";
-                    prefs.edit().putString("dark", next).apply();
-                    applyDark();
-                    ((TextView) ((ViewGroup) ((ViewGroup) v).getChildAt(1)).getChildAt(1)).setText(darkLabel());
-                });
-                ccTile(R.drawable.ic_image, "Wallpaper", "Change", v -> showWallpapers());
-                break;
-            case "home":
-                ccTile(R.drawable.ic_home, "Home layout", layoutName(layout), v -> pickLayout());
-                ccTile(R.drawable.ic_apps, "Button style", SKINS[skinIndex()][1], v -> {
-                    prefs.edit().putString("skin", SKINS[(skinIndex() + 1) % SKINS.length][0]).apply();
-                    toast("Button style: " + SKINS[skinIndex()][1]);
-                    recreate(); // the style is a theme, so it needs a fresh inflate
-                });
-                ccTile(R.drawable.ic_apps, "Icons", iconsLabel(), v -> showIconSize());
-                if (layout.equals("dock"))
-                    ccTile(R.drawable.ic_tv, "Clock widget", clockMinimal() ? "Minimal" : "Default", v -> {
-                        prefs.edit().putString("clockMode", clockMinimal() ? "default" : "minimal").apply();
-                        applyClockMode();
-                        setTileSub("Clock widget", clockMinimal() ? "Minimal" : "Default");
-                    });
-                break;
-            case "game":
-                ccTile(R.drawable.ic_game, "Game Mode", "Stream your PC", v -> startGame());
-                ccTile(R.drawable.ic_game, "Game Mode app", gameLabel(), v -> gameMenu());
-                ccTile(R.drawable.ic_game, "Game Mode icon", gameIconLabel(), v -> toggleGameIcon());
-                break;
-            case "system":
-                ccTile(R.drawable.ic_settings, "Settings", "All settings", v -> openSettings());
-                ccTile(R.drawable.ic_tv, "Setup", "Run the setup again", v -> start(new Intent(this, SetupActivity.class)));
-                ccTile(R.drawable.ic_home, "Updates", updateLabel(), v -> {
-                    if (update != null) showUpdate(update);
-                    else { toast("Checking for updates..."); checkUpdate(true); }
-                });
-                break;
-        }
+    void nextDark() {
+        String next = darkMode().equals("auto") ? "on" : darkMode().equals("on") ? "off" : "auto";
+        prefs.edit().putString("dark", next).apply();
+        setTileSub("Light and dark", darkLabel());
+        applyDark();
     }
 
-    void ccTile(int icon, String title, String sub, View.OnClickListener l) { ccTile(icon, title, sub, l, 156); }
+    String scenes() { return prefs.getString("scenes", "on"); }
 
-    void ccTile(int icon, String title, String sub, View.OnClickListener l, int widthDp) {
-        LinearLayout t = new LinearLayout(this);
-        t.setOrientation(LinearLayout.HORIZONTAL);
-        t.setGravity(Gravity.CENTER_VERTICAL);
-        t.setFocusable(true);
-        t.setBackgroundResource(R.drawable.cc_tile);
-        t.setPadding(px(12), 0, px(10), 0);
-        ImageView iv = new ImageView(this);
-        if (icon != 0) iv.setImageResource(icon);
-        iv.setVisibility(icon != 0 ? View.VISIBLE : View.GONE); // keeps the tile's child layout the same (setTileSub reads it)
-        iv.setImageTintList(getColorStateList(R.color.pill_text));
-        iv.setDuplicateParentStateEnabled(true);
-        t.addView(iv, new LinearLayout.LayoutParams(px(20), px(20)));
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(px(10), 0, 0, 0);
-        col.setDuplicateParentStateEnabled(true);
-        for (int i = 0; i < 2; i++) {
-            TextView tv = new TextView(this);
-            tv.setText(i == 0 ? title : sub);
-            tv.setTextSize(i == 0 ? 13 : 11);
-            tv.setTextColor(getColorStateList(R.color.pill_text));
-            tv.setAlpha(i == 0 ? 1f : 0.7f);
-            tv.setSingleLine(true);
-            tv.setDuplicateParentStateEnabled(true);
-            if (i == 0) tv.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-            col.addView(tv);
-        }
-        t.addView(col);
-        t.setOnClickListener(l);
-        t.setOnFocusChangeListener((v, f) -> zoom(v, f, 1.04f));
-        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-        lp.width = px(widthDp);
-        lp.height = px(54);
-        lp.setMargins(px(5), px(5), px(5), px(5));
-        ccGrid.addView(t, lp);
+    String scenesLabel() { return scenes().equals("off") ? "Off" : scenes().equals("calm") ? "Calm" : "On"; }
+
+    void nextScenes() {
+        prefs.edit().putString("scenes", scenes().equals("on") ? "calm" : scenes().equals("calm") ? "off" : "on").apply();
+        setTileSub("Weather scenes", scenesLabel());
+        settings.state("Weather", weatherLabel());
+        for (String s : new String[]{"Weather", "Weather clock"}) settings.faint(s, scenes().equals("off"));
+        weatherScene();
+    }
+
+    static final String[] BY_HAND = {"Rain", "Drizzle", "Snow", "Wind", "Fog", "Storm"};
+
+    /** The weather that was chosen to be on Home always, whatever it is outside; null = automatic. */
+    String byHand() {
+        String s = prefs.getString("wxHand", null);
+        return s != null && Arrays.asList(BY_HAND).contains(s) ? s : null;
+    }
+
+    void setByHand(String s) {
+        prefs.edit().putString("wxHand", s).apply(); // null takes it out
+        weatherScene();
+    }
+
+    String weatherLabel() { return (byHand() == null ? "Automatic" : byHand()) + (scenes().equals("off") ? " \u00b7 scenes are off" : ""); }
+
+    /** The clock is made of the weather while a scene is chosen. */
+    boolean wxClock() { return prefs.getBoolean("wxClock", true); }
+
+    String clockLabel() { return wxClock() ? "On" : "Off"; }
+
+    void nextClock() {
+        prefs.edit().putBoolean("wxClock", !wxClock()).apply();
+        settings.state("Weather clock", clockLabel());
+        weatherScene();
+    }
+
+    void updates() {
+        if (update != null) showUpdate(update);
+        else { toast("Checking for updates..."); checkUpdate(true); }
     }
 
     // ---------- updates (GitHub releases, see Updater) ----------
@@ -1063,10 +1029,9 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     update = fresh ? r : null;
                     setTileSub("Updates", updateLabel());
-                    if (fresh && (manual || !r.version.equals(prefs.getString("updSeen", "")))) {
-                        prefs.edit().putString("updSeen", r.version).apply();
-                        showUpdate(r);
-                    } else if (manual) toast("Bruce TV is up to date (v" + version() + ")");
+                    boolean tell = fresh && (manual || !r.version.equals(prefs.getString("updSeen", "")));
+                    if (tell) settings.found(r);
+                    else if (manual) toast("Bruce TV is up to date (v" + version() + ")");
                 });
             } catch (Exception e) {
                 if (manual) ui.post(() -> toast("Couldn't check for updates"));
@@ -1074,34 +1039,14 @@ public class MainActivity extends Activity {
         });
     }
 
-    void setTileSub(String title, String sub) {
-        for (int i = 0; i < ccGrid.getChildCount(); i++) {
-            ViewGroup col = (ViewGroup) ((ViewGroup) ccGrid.getChildAt(i)).getChildAt(1);
-            if (((TextView) col.getChildAt(0)).getText().toString().equals(title)) ((TextView) col.getChildAt(1)).setText(sub);
-        }
+    void setTileSub(String title, String sub) { settings.state(title, sub); }
+    static String notes(Updater.Release r) {
+        return r.notes.isEmpty() ? "No release notes." : r.notes
+                .replaceAll("(?m)^#+\\s*", "").replace("**", "").replaceAll("(?m)^[-*]\\s+", "•  ");
     }
 
-    /** "What's new" modal with the release notes; Update now downloads and hands over to the system installer. */
-    void showUpdate(Updater.Release r) {
-        String notes = r.notes.isEmpty() ? "No release notes." : r.notes
-                .replaceAll("(?m)^#+\\s*", "").replace("**", "").replaceAll("(?m)^[-*]\\s+", "•  ");
-        TextView body = label(notes, 14);
-        body.setSingleLine(false);
-        body.setEllipsize(null);
-        body.setLineSpacing(0, 1.15f);
-        body.setPadding(px(24), px(8), px(24), px(8));
-        int maxH = getResources().getDisplayMetrics().heightPixels * 45 / 100;
-        android.widget.ScrollView sv = new android.widget.ScrollView(this) {
-            @Override protected void onMeasure(int w, int h) {
-                super.onMeasure(w, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
-            }
-        };
-        sv.setFocusable(true); // Up from the buttons lands here, and the d-pad scrolls the notes
-        sv.addView(body);
-        dialog().setTitle("What's new in v" + r.version + "  (you have v" + version() + ")").setView(sv)
-                .setPositiveButton("Update now", (d, w) -> installUpdate(r))
-                .setNegativeButton("Later", null).show();
-    }
+    /** "What's new" with the release notes; Update now downloads and hands over to the system installer. */
+    void showUpdate(Updater.Release r) { settings.update(r); }
 
     void installUpdate(Updater.Release r) {
         if (!getPackageManager().canRequestPackageInstalls()) { // build.ps1 grants this over adb; otherwise ask once
@@ -1109,16 +1054,18 @@ public class MainActivity extends Activity {
             start(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
             return;
         }
-        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setPadding(px(24), px(16), px(24), px(16));
-        AlertDialog dlg = dialog().setTitle("Downloading v" + r.version).setView(bar).setCancelable(false).show();
+        QuietPanel.Slider bar = settings.download(r.version);
+        download(r, bar::set, settings::downloaded);
+    }
+
+    void download(Updater.Release r, java.util.function.IntConsumer progress, Runnable end) {
         bg.execute(() -> {
             try {
-                File apk = Updater.download(this, r, p -> ui.post(() -> bar.setProgress(p)));
+                File apk = Updater.download(this, r, p -> ui.post(() -> progress.accept(p)));
                 Updater.install(this, apk);
-                ui.post(dlg::dismiss);
+                ui.post(end);
             } catch (Exception e) {
-                ui.post(() -> { dlg.dismiss(); toast("Update failed: " + e.getMessage()); });
+                ui.post(() -> { end.run(); toast("Update failed: " + e.getMessage()); });
             }
         });
     }
@@ -1134,6 +1081,18 @@ public class MainActivity extends Activity {
     // The TV's own Picture menu (backlight, contrast...) is stored behind a signature permission and is applied to
     // video, not to the app layer, so the launcher can't follow it. Color and contrast are the launcher's own picture controls.
     // Both default to neutral (100%): a fresh install must not tint the picture.
+    void setBacklight(int pct) {
+        Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+        Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, Math.max(15, Math.round(pct * 255 / 100f)));
+    }
+
+    void askBacklight() { start(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName()))); }
+
+    void setPicture(String key, int pct) {
+        prefs.edit().putInt(key, pct).apply();
+        applyPicture();
+    }
+
     int colorPct() { return prefs.getInt("pColorP", 100); }
 
     int contrastPct() { return prefs.getInt("pContrastP", 100); }
@@ -1151,120 +1110,7 @@ public class MainActivity extends Activity {
         root.setRenderEffect(RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(m)));
     }
 
-    // ---------- sliders: Display and Icon size ----------
-
-    /** A "title  value" line over a slider from min to max. show(value) gives the text (and may update a preview); apply(value) runs on user changes only. */
-    void slider(LinearLayout box, String title, int min, int max, int now, java.util.function.IntFunction<String> show, java.util.function.IntConsumer apply) {
-        TextView t = label(title + "   " + show.apply(now), 15);
-        t.setPadding(px(4), px(14), px(4), px(2));
-        SeekBar bar = new SeekBar(this);
-        bar.setMax(max - min);
-        bar.setProgress(now - min);
-        bar.setKeyProgressIncrement(Math.max(1, (max - min) / 20)); // d-pad left/right
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar b, int p, boolean user) {
-                t.setText(title + "   " + show.apply(p + min));
-                if (user) apply.accept(p + min);
-            }
-            @Override public void onStartTrackingTouch(SeekBar b) { }
-            @Override public void onStopTrackingTouch(SeekBar b) { }
-        });
-        box.addView(t);
-        box.addView(bar, new LinearLayout.LayoutParams(px(420), -2));
-    }
-
-    LinearLayout sliderBox() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(px(24), px(8), px(24), px(8));
-        return box;
-    }
-
-    /** One panel for the picture: backlight is the TV's real one (needs "modify system settings", which build.ps1 grants over adb), color and contrast act on the launcher. */
-    void showDisplay() {
-        LinearLayout box = sliderBox();
-        if (Settings.System.canWrite(this)) {
-            slider(box, "Backlight", 6, 100, Math.round(brightness() * 100 / 255f), v -> v + "%", v -> { // never fully dark
-                Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-                Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, Math.max(15, Math.round(v * 255 / 100f)));
-            });
-        } else {
-            TextView ask = label("Allow backlight control", 15);
-            ask.setFocusable(true);
-            ask.setOnClickListener(v -> start(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName()))));
-            box.addView(ask);
-        }
-        slider(box, "Color", 80, 150, colorPct(), v -> v + "%", v -> { prefs.edit().putInt("pColorP", v).apply(); applyPicture(); });
-        slider(box, "Contrast", 90, 130, contrastPct(), v -> v + "%", v -> { prefs.edit().putInt("pContrastP", v).apply(); applyPicture(); });
-        dialog().setTitle("Display").setView(box).setPositiveButton("Done", null).show();
-    }
-
-    int iconPct() { return prefs.getInt("iconPct", OLD_SIZES[Math.max(0, Math.min(OLD_SIZES.length - 1, prefs.getInt("iconSize", 2)))]); }
-
     boolean showNames() { return prefs.getBoolean("showNames", true); }
-
-    String iconsLabel() { return (fillDock() ? "Fill dock" : iconPct() + "%") + (showNames() ? " · names" : ""); }
-
-    /** Icons panel: a size slider with a live Bruce TV tile at the size the app icons will have on Home, and whether a name shows when an app is focused. Home redraws when it closes. */
-    void showIconSize() {
-        FrameLayout stage = new FrameLayout(this);
-        FrameLayout tile = new FrameLayout(this);
-        tile.setBackgroundResource(R.drawable.tile_bg);
-        tile.setClipToOutline(true);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setGravity(Gravity.CENTER);
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_launcher);
-        TextView name = label("Bruce TV", 10);
-        col.addView(icon);
-        col.addView(name, new LinearLayout.LayoutParams(-2, -2));
-        tile.addView(col, new FrameLayout.LayoutParams(-1, -1));
-        stage.addView(tile, new FrameLayout.LayoutParams(0, 0, Gravity.CENTER));
-        LinearLayout box = sliderBox();
-        box.addView(stage, new LinearLayout.LayoutParams(-1, px(120))); // tall enough for the biggest tile, so the slider doesn't jump
-        slider(box, "Icon size", 75, 150, iconPct(), v -> {
-            int[] wh = favTile(v / 100f);
-            tile.setLayoutParams(new FrameLayout.LayoutParams(px(wh[0]), px(wh[1]), Gravity.CENTER));
-            icon.setLayoutParams(new LinearLayout.LayoutParams(px(Math.round(30 * v / 100f)), px(Math.round(30 * v / 100f))));
-            name.setTextSize(Math.round(10 * v / 100f));
-            return v + "%  ·  " + wh[0] + " × " + wh[1];
-        }, v -> prefs.edit().putInt("iconPct", v).apply());
-        name.setVisibility(showNames() ? View.VISIBLE : View.GONE);
-        box.addView(toggle("Show app name when focused", showNames(), on -> {
-            prefs.edit().putBoolean("showNames", on).apply();
-            name.setVisibility(on ? View.VISIBLE : View.GONE);
-        }));
-        box.addView(toggle("Show hints (like \"Hold OK on an app for options\")", showHints(), on -> prefs.edit().putBoolean("showHints", on).apply()));
-        if (layout.equals("dock")) // with 3+ apps the dock's tiles resize to fill it, replacing Icon size
-            box.addView(toggle("Fill the dock (3+ apps, replaces Icon size)", fillDock(), on -> prefs.edit().putBoolean("fillDock", on).apply()));
-        if (layout.equals("dock")) { // with all four off, the dock is only the apps
-            box.addView(toggle("Show the All apps button on the dock", showAppsButton(), on -> prefs.edit().putBoolean("showAppsBtn", on).apply()));
-            box.addView(toggle("Show the Inputs button on the dock", showInputsButton(), on -> prefs.edit().putBoolean("showInputsBtn", on).apply()));
-            box.addView(toggle("Show the Game Mode button on the dock", showGameButton(), on -> prefs.edit().putBoolean("showGameBtn", on).apply()));
-            box.addView(toggle("Show the Recent button on the dock", showRecentButton(), on -> prefs.edit().putBoolean("showRecentBtn", on).apply()));
-        }
-        android.widget.ScrollView sv = new android.widget.ScrollView(this); // the options outgrow the dialog; the d-pad scrolls to the focused one
-        sv.addView(box);
-        dialog().setTitle("Icons").setView(sv).setPositiveButton("Done", null).setOnDismissListener(d -> {
-            setTileSub("Icons", iconsLabel());
-            renderFavs(-1);
-            renderGrid(openFolder);
-            liftDockLabel();
-            applyRecentButton();
-            applyHints();
-        }).show();
-    }
-
-    android.widget.Switch toggle(String text, boolean on, java.util.function.Consumer<Boolean> l) {
-        android.widget.Switch sw = new android.widget.Switch(this);
-        sw.setText(text);
-        sw.setTextColor(Color.WHITE);
-        sw.setPadding(px(4), px(18), px(4), px(4));
-        sw.setChecked(on);
-        sw.setOnCheckedChangeListener((b, v) -> l.accept(v));
-        return sw;
-    }
 
     void sleep() {
         closeOverlays();
@@ -1273,9 +1119,13 @@ public class MainActivity extends Activity {
         start(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
     }
 
+    /** Android's own way to start the screensaver chosen in the TV's settings. */
+    static Intent dreamIntent() { return new Intent(Intent.ACTION_MAIN).setClassName("com.android.systemui", "com.android.systemui.Somnambulator"); }
+
     void screensaver() {
+        if (KeyService.openArt()) return;
         try {
-            startActivity(new Intent(Intent.ACTION_MAIN).setClassName("com.android.systemui", "com.android.systemui.Somnambulator"));
+            startActivity(dreamIntent());
         } catch (Exception e) {
             start(new Intent(Settings.ACTION_DREAM_SETTINGS));
         }
@@ -1285,163 +1135,84 @@ public class MainActivity extends Activity {
 
     String darkLabel() {
         String m = darkMode();
-        return m.equals("on") ? "On" : m.equals("off") ? "Off" : "Auto · 7pm to 7am";
+        return m.equals("on") ? "Dark" : m.equals("off") ? "Light" : "Auto (follows the sun)";
     }
 
     boolean dark() {
-        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        String m = darkMode();
-        return m.equals("on") || (m.equals("auto") && (h >= 19 || h < 7));
+        String m = testing() ? "auto" : darkMode();
+        return m.equals("on") || (m.equals("auto") && now().dark());
     }
 
-    /** Dark mode: a dark layer over the wallpaper, grey glass buttons and shaded app icons (a theme, so the screen is recreated when it flips). */
+    /** Dark mode has its own colors for everything, so the screen is recreated when it flips. */
     void applyDark() {
-        if (dark() != darkOn) { recreate(); return; }
-        dim.setVisibility(View.VISIBLE);
-        dim.setAlpha(darkOn || home.getVisibility() != View.VISIBLE ? 1f : 0f);
-        View scrim = findViewById(R.id.scrim); // light mode: the wallpaper is shown as it is
-        if (scrim != null) { scrim.setVisibility(darkOn ? View.VISIBLE : View.GONE); scrim.setAlpha(DARK_SCRIM); }
+        if (dark() != darkOn) flip();
+        else applyShade();
     }
 
-    boolean glassy() { return skinIndex() != 0 || darkOn; }
+    static String keepFocus; // what was selected when the light changed: "fav:3" or "id:<view id>"
 
-    // ---------- continue watching ----------
-
-    void loadContinue() {
-        bg.execute(() -> {
-            List<String[]> rows = new ArrayList<>();
-            String[] cols = {TvContract.WatchNextPrograms.COLUMN_PACKAGE_NAME, TvContract.WatchNextPrograms.COLUMN_TITLE,
-                    TvContract.WatchNextPrograms.COLUMN_EPISODE_TITLE, TvContract.WatchNextPrograms.COLUMN_POSTER_ART_URI,
-                    TvContract.WatchNextPrograms.COLUMN_INTENT_URI, TvContract.WatchNextPrograms.COLUMN_LAST_PLAYBACK_POSITION_MILLIS,
-                    TvContract.WatchNextPrograms.COLUMN_DURATION_MILLIS};
-            try (Cursor c = getContentResolver().query(TvContract.WatchNextPrograms.CONTENT_URI, cols, null, null,
-                    TvContract.WatchNextPrograms.COLUMN_LAST_ENGAGEMENT_TIME_UTC_MILLIS + " DESC")) {
-                while (c != null && c.moveToNext() && rows.size() < 10) {
-                    if (getPackageName().equals(c.getString(0)) || c.getString(4) == null) continue;
-                    String[] r = new String[7];
-                    for (int i = 0; i < 7; i++) r[i] = c.getString(i);
-                    rows.add(r);
-                }
-            } catch (Exception ignored) { } // no access on this TV: the row stays hidden
-            ui.post(() -> renderContinue(rows));
-        });
+    /** Light to dark or back, with the same item still selected afterwards. */
+    void flip() {
+        keepFocus(getCurrentFocus(), plainHome());
+        keepOpen();
+        shadeWas = darkOn ? findViewById(R.id.scrim).getAlpha() : 0;
+        recreate();
     }
 
-    void renderContinue(List<String[]> rows) {
-        contRows = rows;
-        if (contTile != null) { // Bento: the first item's poster fills its tile
-            ((ImageView) ((ViewGroup) contTile).getChildAt(0)).setImageDrawable(null);
-            if (!rows.isEmpty() && rows.get(0)[3] != null) loadThumb(contTile, poster(rows.get(0)[3]), 640);
+    /** The settings window stays open while the screen is rebuilt under it, and closing it goes back to where it was opened. */
+    void keepOpen() {
+        settings.keep();
+        if (settings.page != null) keepFocus(opener, true);
+    }
+
+    void keepFocus(View f, boolean on) {
+        keepFocus = f == null || !on ? null
+                : f.getParent() == favRow ? "fav:" + favRow.indexOfChild(f)
+                : f.getId() != View.NO_ID ? "id:" + f.getId() : null;
+    }
+
+    static float shadeWas = -1; // the shade just before the light changed; the new screen goes on from there
+    long shadeEnd;
+
+    void restoreFocus(String keep) {
+        View v = kept(keep);
+        if (v == null || !v.requestFocus()) focusFirstFav();
+    }
+
+    View kept(String keep) {
+        if (keep == null) return null;
+        int n = Integer.parseInt(keep.substring(keep.indexOf(':') + 1));
+        return keep.startsWith("fav:") ? favRow.getChildAt(n) : findViewById(n);
+    }
+
+    float wallShade = Dark.SHADE; // dark mode: the shade for a wallpaper that is not one of the Time of day pictures
+
+    float darkShade() { return cur != null ? cur.shade : wallShade; }
+
+    /** The shading between the picture and the rest. In dark mode always black, as much as the picture needs. In light mode Home has its own shade at the top and the bottom. */
+    void applyShade() {
+        if (!slide.busy()) { // the slide has it in hand
+            dim.animate().cancel();
+            dim.setBackgroundColor(menuShade()); // only behind the menus, so their text reads
+            dim.setVisibility(View.VISIBLE);
+            dim.setAlpha(home.getVisibility() != View.VISIBLE ? 1f : 0f);
         }
-        updateHero();
-        if (continueRow == null) return;
-        continueRow.removeAllViews();
-        continueBox.setVisibility(rows.isEmpty() ? View.GONE : View.VISIBLE);
-        int[] cc = contCard();
-        for (String[] r : rows) {
-            String title = r[2] != null ? r[1] + " · " + r[2] : r[1];
-            FrameLayout f = baseTile(title);
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            f.addView(iv, new FrameLayout.LayoutParams(-1, -1));
-            View shade = new View(this);
-            shade.setBackgroundResource(R.drawable.scrim_bottom);
-            f.addView(shade, new FrameLayout.LayoutParams(-1, px(40), Gravity.BOTTOM));
-            TextView tv = label(title, 10);
-            FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-            tlp.bottomMargin = px(4);
-            f.addView(tv, tlp);
-            long pos = parse(r[5]), dur = parse(r[6]);
-            if (pos > 0 && dur > 0) {
-                View bar = new View(this);
-                bar.setBackgroundColor(Color.WHITE);
-                f.addView(bar, new FrameLayout.LayoutParams((int) (px(cc[0]) * Math.min(1.0, pos / (double) dur)), px(3), Gravity.BOTTOM));
-            }
-            f.setOnClickListener(v -> resume(r));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(cc[0]), px(cc[1]));
-            lp.setMarginEnd(px(12));
-            continueRow.addView(f, lp);
-            if (r[3] != null) loadThumb(f, poster(r[3]));
+        View scrim = findViewById(R.id.scrim);
+        scrim.setBackgroundColor(Color.BLACK);
+        scrim.setVisibility(View.VISIBLE); // fully see-through costs nothing: it is not drawn
+        long now = android.os.SystemClock.uptimeMillis();
+        if (shadeWas >= 0) {
+            scrim.setAlpha(shadeWas);
+            shadeWas = -1;
+            shadeEnd = now + FADE;
         }
+        if (fading != null) return; // it takes the shade along
+        scrim.animate().cancel();
+        float to = darkOn ? darkShade() : 0;
+        if (now < shadeEnd) scrim.animate().alpha(to).setDuration(shadeEnd - now).start(); else scrim.setAlpha(to);
     }
 
-    Bytes poster(String s) {
-        return () -> {
-            Uri u = Uri.parse(s);
-            if (u.getScheme() != null && u.getScheme().startsWith("http")) return http(s);
-            try (InputStream in = getContentResolver().openInputStream(u)) { return readAll(in); }
-        };
-    }
-
-    void resume(String[] r) {
-        try { start(Intent.parseUri(r[4], Intent.URI_INTENT_SCHEME)); } catch (Exception e) { launch(r[0]); }
-    }
-
-    void resumeFirst() { if (!contRows.isEmpty()) resume(contRows.get(0)); }
-
-    /** Bento tile: what to resume, or the greeting over an animated weather scene when there is nothing. */
-    void updateHero() {
-        String[] r = contRows.isEmpty() ? null : contRows.get(0);
-        String title = r != null ? r[1] : greetText();
-        String sub = r != null ? episodeLine(r) : weatherText;
-        if (contTile != null) {
-            contTitle.setText(title);
-            contSub.setText(sub);
-            contTile.setFocusable(r != null);
-            wxScene.setVisibility(r == null ? View.VISIBLE : View.GONE);
-        }
-    }
-
-    void applyWx() { if (wxScene != null) wxScene.set(wxCode, wxDay); }
-
-    /** Bento: the Game Mode tile wears the cover of the game last played on the PC (cached, so it shows with the PC off too). */
-    void loadLastGame() {
-        if (gameArt == null) return;
-        File img = new File(getFilesDir(), "lastgame.jpg");
-        if (gameArt.getDrawable() == null && img.exists()) bg.execute(() -> {
-            try {
-                Bitmap bm = decode(Files.readAllBytes(img.toPath()), 600);
-                ui.post(() -> showGame(bm, prefs.getString("lastGame", "")));
-            } catch (Exception ignored) { }
-        });
-        long now = System.currentTimeMillis();
-        if (now - lastGameAt < 5 * 60_000) return;
-        lastGameAt = now;
-        bg.execute(() -> {
-            try {
-                String ip = prefs.getString("pc_ip", "");
-                if (ip.isEmpty()) return; // Setup hasn't found the PC yet
-                String pc = "http://" + ip + ":8766"; // pc/game-mode/last-game.py, always on
-                JSONObject g = new JSONObject(new String(http(pc + "/api/last")));
-                if (!g.has("art")) return;
-                String id = g.getString("art"), name = g.getString("name");
-                if ((id + name).equals(prefs.getString("lastGameKey", "")) && img.exists()) return;
-                byte[] data;
-                try { data = http((g.optBoolean("local") ? pc + "/art/" : "https://cdn.cloudflare.steamstatic.com/steam/apps/") + id + "/library_600x900.jpg"); }
-                catch (Exception e) { data = http("https://cdn.cloudflare.steamstatic.com/steam/apps/" + id + "/header.jpg"); }
-                Bitmap bm = decode(data, 600);
-                if (bm == null) return;
-                try (FileOutputStream out = new FileOutputStream(img)) { out.write(data); }
-                prefs.edit().putString("lastGameKey", id + name).putString("lastGame", name).apply();
-                ui.post(() -> showGame(bm, name));
-            } catch (Exception e) { android.util.Log.w("Bearacle", "last game", e); } // PC is off: keep the cached cover
-        });
-    }
-
-    void showGame(Bitmap bm, String name) {
-        gameArt.setImageBitmap(bm);
-        if (!name.isEmpty()) gameSub.setText("Last played: " + name);
-    }
-
-    static String episodeLine(String[] r) {
-        long pos = parse(r[5]), dur = parse(r[6]);
-        String ep = r[2] != null ? r[2] : "", left = pos > 0 && dur > pos ? (dur - pos) / 60_000 + " min left" : "";
-        return ep.isEmpty() || left.isEmpty() ? ep + left : ep + "  ·  " + left;
-    }
-
-    static long parse(String s) { try { return Long.parseLong(s); } catch (Exception e) { return 0; } }
-
-    // ---------- inputs, settings, game ----------
+    // ---------- inputs, settings ----------
 
     void showInputs() {
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
@@ -1455,102 +1226,451 @@ public class MainActivity extends Activity {
             names.add(l.toString());
         }
         if (list.isEmpty()) { launch("com.mediatek.tv.oneworld.tvcenter"); return; }
-        dialog().setTitle("Inputs").setItems(names.toArray(new String[0]), (d, w) ->
-                start(new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(list.get(w).getId()))))
-                .show();
+        java.util.function.IntConsumer pick = w -> start(new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(list.get(w).getId())));
+        settings.inputs(names, pick);
     }
 
     void openSettings() { start(new Intent(Settings.ACTION_SETTINGS)); }
-
-    void startGame() { startActivity(new Intent(this, GameBootActivity.class)); }
-
-    static final String[] GAME_LABELS = {"Default · Bruce Game Mode", "3rd party · Playnite", "Steam Big Picture", "Desktop", "Just open Moonlight"};
-    static final String[] GAME_VALUES = {"Game Mode", "Playnite", "Steam Big Picture", "Desktop", ""};
-
-    String gameLabel() {
-        int i = Arrays.asList(GAME_VALUES).indexOf(prefs.getString("game_app", "Game Mode"));
-        return GAME_LABELS[Math.max(0, i)];
-    }
-
-    String gameIconLabel() { return favs().contains(GAME) ? "Remove from Home" : "Install on Home"; }
-
-    /** The Game Mode icon (the PS5-logo app that opens Game Mode) is an app like any other: pin it to Home or take it off. */
-    void toggleGameIcon() {
-        List<String> f = favs();
-        if (f.remove(GAME)) toast("Game Mode icon removed from Home");
-        else { f.add(GAME); toast("Game Mode icon installed on Home"); }
-        saveFavs(f);
-        renderFavs(-1);
-        setTileSub("Game Mode icon", gameIconLabel());
-    }
-
-    /** What the Game Mode button streams: Bruce's own menu by default, or a 3rd-party launcher on the PC (Playnite). */
-    void gameMenu() {
-        dialog().setTitle("Game Mode opens…").setItems(GAME_LABELS, (d, w) -> {
-            prefs.edit().putString("game_app", GAME_VALUES[w]).apply();
-            setTileSub("Game Mode app", gameLabel());
-            toast(w == 1 ? "Game Mode → Playnite (it must be installed on the PC)" : "Game Mode → " + GAME_LABELS[w]);
-        }).show();
-    }
 
     // ---------- wallpaper ----------
 
     File wallFile() { return new File(getFilesDir(), "wall.jpg"); }
 
     void applyStoredWallpaper() {
-        String mode = prefs.getString("wall", "nature");
+        if (sunMode()) {
+            if (cur != null) { // the screen was rebuilt: keep the picture, followSun() changes it with a fade if it is time
+                wall.setImageDrawable(cur.drawable(getResources()));
+                qClock.place(spotOf(cur.photo));
+                skin(cur, cur, 1);
+                readShade();
+            } else {
+                wall.setImageDrawable(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, SKY[now().part])); // the few frames until the saved photo is read
+                loadDay(false);
+            }
+            applyShade();
+            return;
+        }
+        String mode = prefs.getString("wall", "sun");
         if (mode.startsWith("grad:")) { showWall(gradient(Integer.parseInt(mode.substring(5)))); return; }
         if (!wallFile().exists()) { showWall(gradient(0)); return; }
-        wall.setImageDrawable(gradient(0)); // until the photo decodes (not blurred into the glass)
+        if (fading != null) fading.cancel();
+        cur = null;
+        wallShade = Dark.SHADE;
+        applyShade();
+        skin(null, null, 1);
+        qClock.place(QuietClock.HOME);
+        wall.setImageDrawable(gradient(0)); // until the photo decodes
         bg.execute(() -> {
             try {
                 Bitmap bm = decode(Files.readAllBytes(wallFile().toPath()), 1920);
-                ui.post(() -> showWall(new BitmapDrawable(getResources(), bm)));
+                ui.post(() -> { if (mode.equals(prefs.getString("wall", "sun")) && !testing()) showWall(new BitmapDrawable(getResources(), bm)); });
             } catch (Exception ignored) { }
         });
     }
 
+    /** Any wallpaper but the Time of day pictures (those go through showDay). */
     void showWall(Drawable d) {
+        browse.gone();
+        if (fading != null) fading.cancel();
+        cur = null;
+        wallShade = Dark.SHADE;
+        skin(null, null, 1);
+        qClock.place(QuietClock.HOME);
         wall.setImageDrawable(d);
-        frostWall();
+        applyShade();
+        readShade();
+        updateCredit();
+        weatherScene(); // Art has none
     }
 
-    /** Glass skins: put the blurred wallpaper under a panel's own glass fill. */
-    void frost(int id, int radiusDp) {
-        View v = findViewById(id);
-        if (v != null) frost(v, radiusDp);
+    // ---------- time of day ----------
+
+    /** A picture of the "Time of day" set, a painting, or the drawn valley when photo is null, cut to the shape of the screen. */
+    static class Pic {
+        String key;
+        int part;
+        long slot;
+        int pick;                 // wallPick when it was asked for
+        boolean paint;            // for Art
+        Photos.Photo photo;
+        Bitmap bm;
+        float shade = Dark.SHADE; // dark mode
+        QuietClock.Spot spot;     // where its clock goes
+        QuietClock.Face face;     // and that clock, until it is on the screen
+        Art.Painting art() { return photo instanceof Art.Painting ? (Art.Painting) photo : null; }
+        BitmapDrawable drawable(android.content.res.Resources r) { return new BitmapDrawable(r, bm); }
     }
 
-    void frost(View v, int radiusDp) {
-        Drawable fill = v.getBackground();
-        Frost f = new Frost(v, px(radiusDp));
-        v.setBackground(null); // detach first, or the layer's callback on it is cleared again
-        v.setBackground(new LayerDrawable(fill == null ? new Drawable[]{f} : new Drawable[]{f, fill}));
-        frosted.add(v);
+    static Pic cur; // the picture on the screen; null with any other wallpaper. Outlives a rebuild of the screen, so that never shows black.
+    static Photos photos;
+    static Art art;
+    static final ExecutorService PIC = Executors.newSingleThreadExecutor(); // reads and cuts one picture at a time
+    static final int FADE = 1500;
+    static final int[][] SKY = {{0xFF8FA9D6, 0xFFF3B9A6, 0xFFFFE3B0}, {0xFF5BA9E6, 0xFFBFE3F7}, {0xFF2B2A5E, 0xFFB5476B, 0xFFFF9A56}, {0xFF050A1E, 0xFF1D2F5C}};
+    int loading; // pictures on their way to the screen
+
+    // Only for testing over adb, see testDay(). In memory only.
+    static int testPart = -1;
+    static boolean testValley;
+    static long testEnd;
+
+    static boolean testing() { return testPart >= 0 && android.os.SystemClock.elapsedRealtime() < testEnd; }
+
+    /** adb shell am start -n com.bearacle.tv/.MainActivity --es part night [--ez valley true] [--es photo n25, or a painting: a52178]
+     *  shows that part of the day, whatever the clock and the settings say. "--es part auto", 30 minutes or a restart of the app ends it. Nothing is saved, only Art goes on to its next painting. */
+    void testDay(Intent i) {
+        String p = i.getStringExtra("part");
+        if (p == null) return;
+        testPart = Arrays.asList(DayPart.NAMES).indexOf(p);
+        testValley = i.getBooleanExtra("valley", false);
+        Photos.test = testPart < 0 ? null : i.getStringExtra("photo");
+        testEnd = android.os.SystemClock.elapsedRealtime() + 30 * 60_000;
+        android.util.Log.i("BruceDay", "test: " + (testPart < 0 ? "off" : p + (testValley ? ", valley" : "")));
+        fetchPhotos();
+        ui.postDelayed(() -> followSun(true), 300); // after the menu that may have been open
     }
 
-    /** Buttons carry the tag "glass:<corner radius dp>" from their style. */
-    void frostButtons(View v) {
-        Object t = v.getTag();
-        if (t instanceof String && ((String) t).startsWith("glass:")) frost(v, Integer.parseInt(((String) t).substring(6)));
-        if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) frostButtons(((ViewGroup) v).getChildAt(i));
+    // For the weather by hand, and for testing over adb, see testWeather().
+    static final String[] TEST_WX = {"clear", "none", "drizzle", "rain", "snow", "wind", "fog", "storm", "old"};
+    static final int[][] TEST_CODE = {{0, 5}, {3, 5}, {53, 18}, {63, 18}, {73, 10}, {3, 55}, {45, 5}, {95, 48}, {63, 18}}; // weather code, wind
+    static int testWx = -1, testWind; // in memory only
+    static long testWxEnd;
+
+    /** adb shell am start -n com.bearacle.tv/.MainActivity --es weather rain [--ei wind 40] [--es part night]
+     *  shows the scene of that weather, by the same rules as real weather. "--es weather auto", 30 minutes or a restart of the app ends it. Nothing is saved. */
+    void testWeather(Intent i) {
+        String w = i.getStringExtra("weather");
+        if (w == null) return;
+        testWx = Arrays.asList(TEST_WX).indexOf(w);
+        testWind = testWx < 0 ? 0 : i.getIntExtra("wind", TEST_CODE[testWx][1]);
+        testWxEnd = android.os.SystemClock.elapsedRealtime() + 30 * 60_000;
+        if (testWx < 0) QuietClock.testTime = null;
+        android.util.Log.i("BruceWx", "test: " + (testWx < 0 ? "off" : w + ", wind " + testWind));
+        ui.postDelayed(this::weatherScene, 300); // after the menu that may have been open
     }
 
-    /** Light mode: nothing shades the wallpaper, so a soft dark glow behind the Dock's clock block fades in as far as the wallpaper under it is bright. */
-    void adaptText(Bitmap b) {
-        View glow = findViewById(R.id.clockGlow);
-        if (glow != null) glow.setAlpha(darkOn || clockMinimal() ? 0f : Math.max(0f, Math.min(1f, (luma(b, .05f, .05f, .34f, .42f) - .35f) / .4f)));
+    /** adb shell am start -n com.bearacle.tv/.MainActivity --es time 11:11
+     *  shows exactly this time on the clock. "--es time auto", "--es weather auto", 30 minutes or a restart of the app ends it. Nothing is saved. */
+    void testTime(Intent i) {
+        String t = i.getStringExtra("time");
+        if (t == null) return;
+        QuietClock.testTime = t.matches("(1?[0-9]|0[0-9]|2[0-3]):[0-5][0-9]") ? t : null;
+        QuietClock.testEnd = android.os.SystemClock.elapsedRealtime() + 30 * 60_000;
+        android.util.Log.i("BruceWx", "test time: " + (QuietClock.testTime == null ? "off" : t));
     }
 
-    boolean clockMinimal() { return layout.equals("dock") && prefs.getString("clockMode", "default").equals("minimal"); }
+    /** What the clock is made of: the scene that is chosen, also while a menu stops it. */
+    int clockKind() { return wxClock() && !painted() ? wxNow(null) : WeatherScene.NONE; }
 
-    /** Dock layout: "Minimal" swaps the big clock block for a small clock and the weather beside the top-right buttons. */
-    void applyClockMode() {
-        View block = findViewById(R.id.clockBlock), mini = findViewById(R.id.miniClock);
-        if (block == null || mini == null) return;
-        block.setVisibility(clockMinimal() ? View.GONE : View.VISIBLE);
-        mini.setVisibility(clockMinimal() ? View.VISIBLE : View.GONE);
-        if (Frost.blur != null) adaptText(Frost.blur);
+    /** Tells the moving weather what belongs on Home now, and whether Home is in front at all. */
+    void weatherScene() {
+        if (isDestroyed() || slide.busy()) return;
+        float[] w = {0};
+        int kind = painted() ? WeatherScene.NONE : wxNow(w);
+        boolean seen = front && !unfocused, plain = plainHome() || browse.on();
+        qClock.made(wxClock() && !painted() ? kind : WeatherScene.NONE, seen && plain);
+        scene.show(kind, w[0], scenes().equals("calm"), darkOn, seen && plain, seen && !plain);
+    }
+
+    /** The scene of the weather now, or none; speed[0] gets the wind. */
+    int wxNow(float[] speed) {
+        long at = wxAt;
+        int code = wxCode;
+        float wind = wxWind, gust = wxGust;
+        String hand = byHand();
+        if (hand != null) {
+            int[] w = TEST_CODE[Arrays.asList(TEST_WX).indexOf(hand.toLowerCase(java.util.Locale.ROOT))];
+            code = w[0];
+            wind = gust = w[1];
+            at = System.currentTimeMillis();
+        }
+        if (testWx >= 0 && android.os.SystemClock.elapsedRealtime() < testWxEnd) {
+            code = TEST_CODE[testWx][0];
+            wind = gust = testWind;
+            at = System.currentTimeMillis() - (TEST_WX[testWx].equals("old") ? WeatherScene.OLD + 60_000 : 0);
+        }
+        if (speed != null) speed[0] = wind;
+        return scenes().equals("off") || Math.abs(System.currentTimeMillis() - at) > WeatherScene.OLD ? WeatherScene.NONE : WeatherScene.pick(code, wind, gust);
+    }
+
+    DayPart now() {
+        long t = System.currentTimeMillis();
+        DayPart d = DayPart.at(t, TimeZone.getDefault().getOffset(t), prefs.getLong("sunRise", 0), prefs.getLong("sunSet", 0));
+        return testing() ? d.next(testPart) : d;
+    }
+
+    /** "Time of day" ("sun"), "Art" or "Drawn valley" is the wallpaper. */
+    boolean sunMode() {
+        String m = prefs.getString("wall", "sun");
+        return testing() || m.equals("sun") || m.equals("art") || m.equals("valley");
+    }
+
+    boolean artMode() {
+        return testing() && Photos.test != null ? Photos.test.startsWith("a") : !valleyOnly() && prefs.getString("wall", "sun").equals("art");
+    }
+
+    /** What is on the screen belongs to Art, also when that is the drawn valley: no moving weather and no weather clock. */
+    boolean painted() { return cur != null ? cur.paint : artMode(); }
+
+    boolean valleyOnly() { return testing() ? testValley : prefs.getString("wall", "sun").equals("valley"); }
+
+    static synchronized Photos photos(Context c) throws Exception {
+        if (photos == null) try (InputStream in = c.getAssets().open("photos.json")) {
+            photos = new Photos(new String(readAll(in), "UTF-8"), new File(c.getFilesDir(), "photos"), c.getSharedPreferences(PREFS, MODE_PRIVATE));
+        }
+        return photos;
+    }
+
+    static synchronized Art art(Context c) throws Exception {
+        if (art == null) try (InputStream in = c.getAssets().open("art/art.json")) {
+            art = new Art(new String(readAll(in), "UTF-8"), new File(c.getFilesDir(), "art"), c.getSharedPreferences(PREFS, MODE_PRIVATE));
+        }
+        return art;
+    }
+
+    /** Changes the picture, and light to dark, when the sun says so. Only on plain Home: never under an open menu or dialog, or while an app is being moved.
+     *  back = just returned to Home: a photo that arrived meanwhile may take the place of its backup. */
+    void followSun(boolean back) {
+        if (fading != null) { again = true; return; } // one change after the other
+        if (moving != null || browse.busy() || !plainHome() || !hasWindowFocus() || isDestroyed() || loading > 0) return;
+        if (dark() != darkOn) { flip(); return; } // the rebuilt screen starts with the old picture and comes back here
+        if (!sunMode()) { if (cur != null) applyStoredWallpaper(); return; } // a test ended
+        if (back || cur == null || cur.slot != now().slot()) loadDay(true);
+    }
+
+    /** Save the photos for now and the next four parts, quietly in the background. */
+    void fetchPhotos() {
+        if (!sunMode() || valleyOnly()) return;
+        DayPart d = now();
+        boolean paint = artMode();
+        Context app = getApplicationContext();
+        live = new java.lang.ref.WeakReference<>(this);
+        PIC.execute(() -> { try { if (paint) art(app).fetch(MainActivity::photoSaved); else photos(app).fetch(d, MainActivity::photoSaved); } catch (Exception e) { android.util.Log.w("BruceDay", "photo list", e); } });
+    }
+
+    static volatile java.lang.ref.WeakReference<MainActivity> live = new java.lang.ref.WeakReference<>(null);
+
+    /** A photo arrived: if it is for now and plain Home is showing, fade to it. */
+    static void photoSaved() {
+        MainActivity a = live.get();
+        if (a != null) a.ui.post(a::showSaved);
+    }
+
+    void showSaved() {
+        if (loading > 0) ui.postDelayed(this::showSaved, 1000);
+        else if (artMode() && shown == wallOverlay && cur != null && cur.photo == null) loadDay(false); // Art was just chosen: this is its first painting
+        else followSun(true);
+    }
+
+    void loadDay(boolean fade) { loadDay(fade, false); }
+
+    /** Off the main thread: pick today's photo, else a saved one, else the valley, and hand it to showDay(). next = another painting. */
+    void loadDay(boolean fade, boolean next) {
+        DayPart d = now();
+        boolean valley = valleyOnly(), paint = artMode();
+        int pick = wallPick, made = paint || !wxClock() ? WeatherScene.NONE : wxNow(null);
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        loading++;
+        float[] row = qRow.widest();
+        float buttons = qTop.left();
+        PIC.execute(() -> {
+            Pic n = null;
+            try {
+                n = pic(d, valley, paint, next, dm.widthPixels, dm.heightPixels);
+                n.pick = pick;
+                n.paint = paint;
+                if (n.bm != null) {
+                    n.spot = spotOf(n.photo, row, buttons);
+                    if (!fade) n.face = qClock.face(n.spot, made);
+                    if (darkOn) n.shade = n.art() != null ? n.art().shade : Dark.shade(small(n.drawable(getResources())), n.part == DayPart.NIGHT, QuietClock.Face.behind(n.spot.thin));
+                }
+            } catch (Throwable e) {
+                android.util.Log.w("BruceDay", "picture", e);
+            }
+            Pic p = n;
+            ui.post(() -> {
+                loading--;
+                if (p != null) showDay(p, fade);
+                if (paint && artTile != null && artTile.isAttachedToWindow()) loadThumb(artTile, this::artThumb);
+                if (next && p != null && p.bm == null) toast("No other painting is saved yet");
+                if (qClock.at() == null) qClock.place(QuietClock.HOME); // never without a clock
+            });
+        });
+    }
+
+    /** bm stays null when that picture is already on the screen. */
+    Pic pic(DayPart d, boolean valley, boolean paint, boolean next, int w, int h) throws Exception {
+        Pic n = new Pic(), c = cur;
+        n.part = d.part;
+        n.slot = d.slot();
+        while (!valley) {
+            Photos all = paint ? art(this) : photos(this);
+            n.photo = paint ? art(this).pick(n.slot, next) : all.best(d);
+            next = false;
+            if (n.photo == null) break;
+            n.key = n.photo.id;
+            if (c != null && c.key.equals(n.key)) return n;
+            try {
+                n.bm = cut(Files.readAllBytes(all.file(n.photo).toPath()), w, h);
+                return n;
+            } catch (java.io.IOException e) {
+                if (!all.file(n.photo).delete()) break; // a damaged file: away with it, and take the next best
+            }
+        }
+        n.photo = null;
+        n.key = "valley-" + DayPart.NAMES[d.part];
+        if (c != null && c.key.equals(n.key)) return n;
+        try (InputStream in = getAssets().open(n.key + ".png")) { n.bm = cut(readAll(in), w, h); }
+        return n;
+    }
+
+    /** The middle of a picture in the shape of the screen. Only that piece is decoded, so nothing bigger than the screen gets into memory. */
+    static Bitmap cut(byte[] b, int w, int h) throws java.io.IOException {
+        BitmapRegionDecoder r = BitmapRegionDecoder.newInstance(b, 0, b.length, false);
+        try {
+            int iw = r.getWidth(), ih = r.getHeight();
+            int cw = Math.min(iw, Math.round(ih * (float) w / h)), ch = Math.min(ih, Math.round(iw * (float) h / w));
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = 1;
+            while (cw / (o.inSampleSize * 2) >= w) o.inSampleSize *= 2;
+            int x = (iw - cw) / 2, y = (ih - ch) / 2;
+            Bitmap bm = r.decodeRegion(new Rect(x, y, x + cw, y + ch), o);
+            if (bm == null) throw new java.io.IOException("not a picture");
+            return bm;
+        } finally { r.recycle(); }
+    }
+
+    void showDay(Pic n, boolean fade) {
+        if (isDestroyed() || !sunMode() || n.pick != wallPick) return; // or something else was chosen meanwhile
+        if (n.bm == null) { if (cur != null && cur.key.equals(n.key)) { cur.slot = n.slot; cur.part = n.part; if (cur.paint != n.paint) { cur.paint = n.paint; weatherScene(); } } return; }
+        if (fade && (!plainHome() || !hasWindowFocus() || moving != null)) return; // a menu opened meanwhile: the next return to Home does it
+        if (n.face == null) { // its clock first, for this very minute and weather
+            loading++;
+            qClock.ready(n.spot, f -> {
+                loading--;
+                n.face = f;
+                if (f != null) showDay(n, fade);
+            });
+            return;
+        }
+        Pic old = cur;
+        cur = n;
+        if ((old != null && old.paint) != n.paint) weatherScene();
+        android.util.Log.i("BruceDay", DayPart.NAMES[n.part] + " " + n.key + ", dark=" + darkOn + ", sunrise " + new Date(prefs.getLong("sunRise", 0)) + ", sunset " + new Date(prefs.getLong("sunSet", 0)));
+        updateCredit();
+        if (fading != null) fading.cancel();
+        if (fade && old != null) { quietFade(old, n, FADE, null); return; }
+        put(n);
+    }
+
+    /** cur, without a fade. */
+    void put(Pic n) {
+        qClock.set(n.face);
+        n.face = null;
+        skin(n, n, 1);
+        applyShade();
+        wall.setImageDrawable(n.drawable(getResources()));
+    }
+
+    ValueAnimator fading; // a photo is changing now
+    boolean again;        // the sun or a new photo asked for the next change meanwhile
+
+    /** The shade of Home and the color of the top buttons, on the way from one picture to the next; null = any other wallpaper. */
+    void skin(Pic old, Pic n, float part) {
+        Art.Painting a = old == null ? null : old.art(), b = n == null ? null : n.art();
+        homeLook.show(a, b, part);
+        int from = a == null || darkOn ? q.text : a.buttonInk, to = b == null || darkOn ? q.text : b.buttonInk;
+        float g = !darkOn && from != Color.WHITE ? 1 : 0, h = !darkOn && to != Color.WHITE ? 1 : 0;
+        qTop.ink(from == to ? to : (int) new android.animation.ArgbEvaluator().evaluate(part, from, to), Quiet.mix(g, h, part));
+    }
+
+    /** The photo, the shade, the clock with its mask and the date change together. then = when it is over, or stopped by something else. */
+    void quietFade(Pic old, Pic n, int ms, Runnable then) {
+        QuietFade d = new QuietFade(old.bm, n.bm);
+        View scrim = findViewById(R.id.scrim);
+        QuietClock.Face face = n.face;
+        n.face = null;
+        scrim.animate().cancel();
+        float from = scrim.getAlpha();
+        wall.setImageDrawable(d);
+        ValueAnimator a = ValueAnimator.ofFloat(0, 1).setDuration(ms);
+        a.setInterpolator(null); // steady
+        a.addUpdateListener(x -> {
+            float p = (float) x.getAnimatedValue();
+            d.part(p);
+            qClock.fade(face, p);
+            scrim.setAlpha(Quiet.mix(from, darkOn ? n.shade : 0, p));
+            skin(old, n, p);
+        });
+        a.addListener(new AnimatorListenerAdapter() {
+            boolean cut;
+            @Override public void onAnimationCancel(Animator x) { cut = true; fading = null; }
+            @Override public void onAnimationEnd(Animator x) {
+                if (cut) { if (then != null) then.run(); return; } // something else is on the screen already
+                fading = null;
+                wall.setImageDrawable(n.drawable(getResources())); // lets go of the old picture
+                skin(n, n, 1);
+                placeClock();
+                if (again) followSun(true);
+                again = false;
+                if (then != null) then.run();
+            }
+        });
+        fading = a;
+        qClock.fade(face, 0);
+        a.start();
+    }
+
+    /** Where the clock goes on this photo, unless the apps or the buttons are in the way there. */
+    QuietClock.Spot spotOf(Photos.Photo p) { return spotOf(p, qRow.widest(), qTop.left()); }
+
+    QuietClock.Spot spotOf(Photos.Photo p, float[] row, float buttons) {
+        if (p instanceof Art.Painting) return ((Art.Painting) p).spot; // always its own
+        QuietClock.Place at = p == null ? null : QuietClock.place(this, p.id), wx = p == null ? null : QuietClock.placeWx(this, p.id);
+        return new QuietClock.Spot(at != null && QuietClock.fits(at, q.u, q.ts, row, buttons) ? at : QuietClock.NORMAL,
+                wx != null && QuietClock.fitsWx(wx, q.u, q.ts, row, buttons) ? wx : QuietClock.NORMAL_WX);
+    }
+
+    /** The apps or the top buttons changed. */
+    void placeClock() {
+        qClock.invalidate(); // the date of a painting looks at the buttons
+        if (fading != null || cur == null || qClock.at() == null) return;
+        QuietClock.Spot s = spotOf(cur.photo);
+        if (qClock.at(s)) return;
+        qClock.move(s);
+        readShade(); // the shade depends on what is behind the clock
+    }
+
+    static String credit(Photos.Photo p) {
+        if (p instanceof Art.Painting) return "Painting: “" + p.title + "”, " + p.by + ", " + ((Art.Painting) p).year + " · " + p.source;
+        return "Photo: “" + p.title + "”, " + p.by + " · " + p.license + " · " + p.source + " · cropped and shaded";
+    }
+
+    /** Wallpaper screen: who made the picture on the screen. */
+    void updateCredit() {
+        TextView t = findViewById(R.id.wallCredit);
+        boolean on = cur != null && cur.photo != null;
+        t.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (on) t.setText(credit(cur.photo));
+    }
+
+    void showCredit() {
+        if (cur == null || cur.photo == null) return;
+        Photos.Photo p = cur.photo;
+        Art.Painting a = cur.art();
+        if (a != null) {
+            String text = "By " + p.by + ", " + a.year + "\n" + p.source + "\nCropped" + (darkOn ? " and shaded" : "") + "\n\nPage of the painting:\n" + p.page
+                    + "\n\nLicense: " + p.license + "\n" + p.licenseUrl + "\n\nDigits: " + a.font.replaceAll("([a-z])(?=[A-Z])", "$1 ").replace("-", " ") + (a.fontLicense == null ? "" : ", " + a.fontLicense);
+            QuietMenu.show(this, q, icons, null, p.title, text, null, Arrays.asList("Close", "Font licenses"), 0, w -> {
+                if (w == 0) return;
+                try (InputStream in = getAssets().open("art/font-licenses.txt")) { QuietMenu.read(this, q, "Font licenses", new String(readAll(in), "UTF-8")); }
+                catch (Exception e) { toast("Can't read the licenses"); }
+            });
+            return;
+        }
+        String text = "By " + p.by + "\n" + p.source + "\nCropped and shaded\n\nPhoto page:\n" + p.page
+                + "\n\nLicense: " + p.license + (p.licenseUrl.isEmpty() ? "" : "\n" + p.licenseUrl);
+        QuietMenu.show(this, q, icons, null, p.title, text, null, Arrays.asList("Close"), 0, w -> { });
     }
 
     /** "⛅ Partly cloudy  12°C  (H 13° / L 9°)" -> "Partly cloudy 12°C" */
@@ -1570,12 +1690,21 @@ public class MainActivity extends Activity {
         return n == 0 ? 0f : sum / (n * 255000f);
     }
 
-    /** Glass skins: a tiny screen-shaped copy of the wallpaper (Frosted is the tinier, so the blurrier). Frost stretches it back up, which is the blur. */
-    void frostWall() {
-        Drawable d = wall.getDrawable();
+    /** Dark mode: how black the shade over the picture must be, from a small copy of it and from what is behind the clock. */
+    void readShade() {
+        if (!darkOn) return;
+        Drawable d = cur != null ? cur.drawable(getResources()) : wall.getDrawable();
         if (d == null) return;
+        if (cur != null && cur.art() != null) { cur.shade = cur.art().shade; applyShade(); return; } // a painting says it itself
+        float a = Dark.shade(small(d), (cur != null ? cur.part : now().part) == DayPart.NIGHT, qClock.at() != null ? QuietClock.Face.behind(qClock.at()) : null);
+        if (cur != null) cur.shade = a; else wallShade = a;
+        applyShade();
+    }
+
+    /** A tiny copy of a wallpaper in the shape of the screen. */
+    Bitmap small(Drawable d) {
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int w = skinIndex() == 2 ? 48 : 96, h = Math.max(1, w * dm.heightPixels / dm.widthPixels);
+        int w = 96, h = Math.max(1, w * dm.heightPixels / dm.widthPixels);
         Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);
         if (d instanceof BitmapDrawable) {
@@ -1593,16 +1722,7 @@ public class MainActivity extends Activity {
             d.draw(c);
             d.setBounds(old);
         }
-        if (darkOn) { // the glass sits under the same shading as the wallpaper: the top and bottom scrim and the dim layer
-            Drawable scrim = getDrawable(R.drawable.scrim);
-            scrim.setBounds(0, 0, w, h);
-            scrim.setAlpha(Math.round(255 * DARK_SCRIM));
-            scrim.draw(c);
-            c.drawColor(DIM);
-        }
-        Frost.blur = b;
-        adaptText(b);
-        for (View v : frosted) v.invalidate();
+        return b;
     }
 
     GradientDrawable gradient(int i) {
@@ -1612,12 +1732,13 @@ public class MainActivity extends Activity {
     /** Fetch today's photo for a daily mode ("nature" or "bing") and make it the wallpaper. */
     void setDaily(String mode, boolean say) {
         String day = today();
+        int choice = wallPick;
         bg.execute(() -> {
             try {
                 String[] pick = mode.equals("nature") ? natureToday() : null;
                 // a photo's 1920 px version is made on first request, which can take longer than the usual timeout
                 byte[] data = pick != null ? http(pick[0], 60_000) : http("https://www.bing.com" + bingImages(1).getJSONObject(0).getString("url"), 60_000);
-                saveWallpaper(data, mode);
+                if (!saveWallpaper(data, mode, choice)) return;
                 prefs.edit().putString("bingDay", day).apply(); // only a success counts: a failed try (network not up after wake) is retried
                 if (say && pick != null) ui.post(() -> toast(pick[1]));
             } catch (Exception e) {
@@ -1630,7 +1751,7 @@ public class MainActivity extends Activity {
     /** Daily photo modes: fetch today's photo if the current one is older (retries every 2 min until it works). */
     void checkDaily() {
         long now = System.currentTimeMillis();
-        String mode = prefs.getString("wall", "nature");
+        String mode = prefs.getString("wall", "sun");
         if (!(mode.equals("nature") || mode.equals("bing")) || today().equals(prefs.getString("bingDay", "")) || now - wallTry < 120_000) return;
         wallTry = now;
         setDaily(mode, false);
@@ -1690,59 +1811,122 @@ public class MainActivity extends Activity {
     }
 
     /** Background thread: store bytes as the wallpaper and show it. */
-    void saveWallpaper(byte[] data, String mode) throws Exception {
+    boolean saveWallpaper(byte[] data, String mode, int pick) throws Exception {
         Bitmap bm = decode(data, 1920);
         if (bm == null) throw new Exception("bad image");
+        if (pick != wallPick) return false; // something else was chosen meanwhile
         try (FileOutputStream out = new FileOutputStream(wallFile())) { out.write(data); }
         prefs.edit().putString("wall", mode).apply();
-        ui.post(() -> showWall(new BitmapDrawable(getResources(), bm)));
+        ui.post(() -> { if (!testing()) showWall(new BitmapDrawable(getResources(), bm)); });
+        return true;
     }
 
     void showWallpapers() {
-        if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES}, 1);
+        String readImages = Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_IMAGES : Manifest.permission.READ_EXTERNAL_STORAGE; // READ_MEDIA_IMAGES is new in Android 13
+        if (checkSelfPermission(readImages) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{readImages}, 1);
         wallRow.removeAllViews();
-        showOverlay(wallOverlay, false);
+        showOverlay(wallOverlay);
+        updateCredit();
 
+        DayPart d = now();
+        View sun = wallTile("Time of day", null, -1);
+        sun.setOnClickListener(v -> { pickDay("sun"); toast("Photos that follow the sun"); });
+        loadThumb(sun, () -> {
+            Photos.Photo p = photos(this).best(d);
+            return p != null ? Files.readAllBytes(photos(this).file(p).toPath()) : valleyBytes(d);
+        });
+        View paint = artTile = wallTile("Art", null, -1);
+        paint.setOnClickListener(v -> {
+            if (testing() || !artMode()) { pickDay("art"); toast("Paintings that follow the sun. OK again: the next one"); }
+            else if (loading == 0) { wallPick++; loadDay(false, true); fetchPhotos(); }
+        });
+        loadThumb(paint, this::artThumb);
+        View valley = wallTile("Drawn valley", null, -1);
+        valley.setOnClickListener(v -> { pickDay("valley"); toast("A drawn valley that follows the sun"); });
+        loadThumb(valley, () -> valleyBytes(d));
         View nature = wallTile("Nature daily", null, -1);
-        nature.setOnClickListener(v -> { setDaily("nature", true); toast("Nature photo of the day"); });
-        nature.requestFocus();
+        nature.setOnClickListener(v -> { wallPick++; prefs.edit().putBoolean("sunMoved", true).apply(); setDaily("nature", true); toast("Nature photo of the day"); });
         bg.execute(() -> {
             try { String[] n = natureToday(); loadThumb(nature, () -> http(n[0].replace("/1920px-", "/500px-"))); } catch (Exception ignored) { }
         });
         View daily = wallTile("Bing daily", null, -1);
-        daily.setOnClickListener(v -> { setDaily("bing", false); toast("Bing photo of the day"); });
+        daily.setOnClickListener(v -> { wallPick++; setDaily("bing", false); toast("Bing photo of the day"); });
         for (int i = 0; i < GRADIENTS.length; i++) {
             int gi = i;
             View t = wallTile(null, gradient(i), -1);
             t.setOnClickListener(v -> {
+                wallPick++;
                 prefs.edit().putString("wall", "grad:" + gi).apply();
                 showWall(gradient(gi));
             });
         }
+        String use = prefs.getString("wall", "sun"); // starts on the one in use; which picture "file" was is not known
+        View on = use.equals("art") ? paint : use.equals("valley") ? valley : use.equals("nature") ? nature : use.equals("bing") ? daily
+                : use.startsWith("grad:") ? wallRow.getChildAt(5 + Integer.parseInt(use.substring(5)) % GRADIENTS.length) : sun;
+        on.requestFocus();
         for (File f : localImages()) {
             View t = wallTile(f.getName(), null, -1);
             loadThumb(t, () -> Files.readAllBytes(f.toPath()));
-            t.setOnClickListener(v -> bg.execute(() -> {
-                try { saveWallpaper(Files.readAllBytes(f.toPath()), "file"); } catch (Exception e) { ui.post(() -> toast("Can't read image")); }
-            }));
+            t.setOnClickListener(v -> {
+                int pick = ++wallPick;
+                bg.execute(() -> {
+                    try { saveWallpaper(Files.readAllBytes(f.toPath()), "file", pick); } catch (Exception e) { ui.post(() -> toast("Can't read image")); }
+                });
+            });
         }
         bg.execute(() -> {
             try {
                 JSONArray imgs = bingImages(8);
                 ui.post(() -> {
+                    View f = wallRow.getFocusedChild();
+                    int was = f == null ? 0 : f.getLeft();
+                    if (f != null) wallRow.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() { // these push the others to the right: the selected one stays where it is
+                        @Override public boolean onPreDraw() {
+                            wallRow.getViewTreeObserver().removeOnPreDrawListener(this);
+                            View strip = findViewById(R.id.wallStrip);
+                            if (f.getLeft() > was) strip.scrollTo(strip.getScrollX() + f.getLeft() - was, 0);
+                            return true;
+                        }
+                    });
                     for (int i = 0; i < imgs.length(); i++) {
                         String url = "https://www.bing.com" + imgs.optJSONObject(i).optString("url");
-                        View t = wallTile(i == 0 ? "Today" : null, null, 1 + i);
+                        View t = wallTile(i == 0 ? "Today" : null, null, 4 + i);
                         loadThumb(t, () -> http(url));
-                        t.setOnClickListener(v -> bg.execute(() -> {
-                            try { saveWallpaper(http(url), "file"); } catch (Exception e) { ui.post(() -> toast("Download failed")); }
-                        }));
+                        t.setOnClickListener(v -> {
+                            int pick = ++wallPick;
+                            bg.execute(() -> {
+                                try { saveWallpaper(http(url), "file", pick); } catch (Exception e) { ui.post(() -> toast("Download failed")); }
+                            });
+                        });
                     }
                     loadThumb(daily, () -> http("https://www.bing.com" + imgs.optJSONObject(0).optString("url")));
                 });
             } catch (Exception ignored) { }
         });
+    }
+
+    View artTile;
+
+    /** The painting on the screen or the one that comes first; from the museum, small, while it is not saved. */
+    byte[] artThumb() throws Exception {
+        Art.Painting p = art(this).shown();
+        File f = art(this).file(p);
+        return f.exists() ? Files.readAllBytes(f.toPath()) : Photos.get(p.image.replace("/1920,1080/", "/640,360/"));
+    }
+
+    byte[] valleyBytes(DayPart d) throws Exception {
+        try (InputStream in = getAssets().open("valley-" + DayPart.NAMES[d.part] + ".png")) { return readAll(in); }
+    }
+
+    /** Wallpaper screen: "Time of day", "Art" or "Drawn valley" chosen. */
+    void pickDay(String mode) {
+        wallPick++;
+        testPart = -1; // a choice ends a test
+        Photos.test = null;
+        prefs.edit().putString("wall", mode).apply();
+        loadDay(false);
+        fetchPhotos();
     }
 
     @Override
@@ -1766,56 +1950,40 @@ public class MainActivity extends Activity {
     }
 
     View wallTile(String text, Drawable d, int at) {
-        FrameLayout f = baseTile(text);
-        f.setOnFocusChangeListener((v, has) -> zoom(v, has, 1.1f));
-        ImageView iv = new ImageView(this);
-        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        if (d != null) iv.setImageDrawable(d);
-        f.addView(iv, new FrameLayout.LayoutParams(-1, -1));
-        if (text != null) f.addView(label(text, 11), new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(160), px(90));
-        lp.setMarginEnd(px(14));
-        wallRow.addView(f, at, lp);
-        return f;
+        QuietTile t = new QuietTile(this, q, text == null ? "" : text);
+        if (d != null) t.pic.setImageDrawable(d);
+        quietPlace(t);
+        wallRow.addView(t, at);
+        return t;
     }
 
     interface Bytes { byte[] get() throws Exception; }
 
     /** Decodes src off the main thread into the tile's first child (an ImageView). */
-    void loadThumb(View tile, Bytes src) { loadThumb(tile, src, 320); }
-
-    void loadThumb(View tile, Bytes src, int maxW) {
+    void loadThumb(View tile, Bytes src) {
         bg.execute(() -> {
             try {
-                Bitmap bm = decode(src.get(), maxW);
+                Bitmap bm = decode(src.get(), 320);
                 ui.post(() -> ((ImageView) ((ViewGroup) tile).getChildAt(0)).setImageBitmap(bm));
             } catch (Exception ignored) { }
         });
     }
 
-    // ---------- greeting & weather ----------
+    // ---------- weather ----------
 
-    String greetText() {
-        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        return h < 5 ? "Good Night" : h < 12 ? "Good Morning" : h < 18 ? "Good Afternoon" : h < 22 ? "Good Evening" : "Good Night";
-    }
-
-    void updateGreeting() {
-        setText(greeting, greetText());
-        updateHero();
-    }
-
-    void refreshWeather() {
+    /** Every half hour. After a failure: again on the next return to Home (back), or five minutes later while Home stays open. */
+    void refreshWeather(boolean back) {
         long now = System.currentTimeMillis();
-        if (now - weatherAt < 30 * 60_000) return;
-        weatherAt = now;
+        if (Math.abs(now - weatherAt) < 30 * 60_000 || !back && Math.abs(now - weatherTry) < 5 * 60_000) return;
+        weatherAt = weatherTry = now;
         bg.execute(() -> {
             try {
                 JSONObject loc = new JSONObject(new String(http("http://ip-api.com/json/?fields=lat,lon")));
                 JSONObject w = new JSONObject(new String(http(String.format(Locale.US,
-                        "https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f&current=temperature_2m,weather_code,is_day"
-                                + "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+                        "https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f&current=temperature_2m,weather_code,is_day,precipitation,snowfall,wind_speed_10m,wind_gusts_10m"
+                                + "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset&timezone=auto&forecast_days=1",
                         loc.getDouble("lat"), loc.getDouble("lon")))));
+                saveSun(w);
                 JSONObject c = w.getJSONObject("current");
                 JSONObject d = w.getJSONObject("daily");
                 String s = wx(c.getInt("weather_code")) + "  " + Math.round(c.getDouble("temperature_2m")) + "°C  (H "
@@ -1823,13 +1991,28 @@ public class MainActivity extends Activity {
                         + Math.round(d.getJSONArray("temperature_2m_min").getDouble(0)) + "°)";
                 int code = c.getInt("weather_code");
                 boolean isDay = c.optInt("is_day", 1) == 1;
-                prefs.edit().putString("wxText", s).putInt("wxCode", code).putBoolean("wxDay", isDay).apply();
-                ui.post(() -> { weatherText = s; wxCode = code; wxDay = isDay; setText(weather, s); setText((TextView) findViewById(R.id.miniWeather), shortWeather(s)); applyWx(); updateHero(); });
+                float wind = (float) c.optDouble("wind_speed_10m"), gust = (float) c.optDouble("wind_gusts_10m"); // NaN when missing
+                long got = System.currentTimeMillis();
+                prefs.edit().putString("wxText", s).putInt("wxCode", code).putBoolean("wxDay", isDay).putLong("wxAt", got).putFloat("wxWind", wind).putFloat("wxGust", gust).apply();
+                ui.post(() -> { weatherText = s; wxCode = code; wxDay = isDay; wxAt = got; wxWind = wind; wxGust = gust; qClock.weather(shortWeather(s), code, isDay); weatherScene(); followSun(false); });
             } catch (Exception e) {
                 android.util.Log.w("Bearacle", "weather", e);
                 weatherAt = 0; // retry on next resume
             }
         });
+    }
+
+    /** Keeps the last good sun times. The place is guessed from the internet address, so a reply for another time zone (a VPN) is ignored. */
+    void saveSun(JSONObject w) {
+        try {
+            int offset = w.getInt("utc_offset_seconds");
+            if (offset * 1000L != TimeZone.getDefault().getOffset(System.currentTimeMillis())) return;
+            JSONObject d = w.getJSONObject("daily");
+            long rise = DayPart.epoch(d.getJSONArray("sunrise").getString(0), offset), set = DayPart.epoch(d.getJSONArray("sunset").getString(0), offset);
+            if (DayPart.usable(rise, set)) prefs.edit().putLong("sunRise", rise).putLong("sunSet", set).apply();
+        } catch (Exception e) {
+            android.util.Log.w("BruceDay", "sun times", e); // the weather itself still shows
+        }
     }
 
     static String wx(int c) {
@@ -1845,175 +2028,20 @@ public class MainActivity extends Activity {
         return "⛈️ Thunderstorm";
     }
 
-    // ---------- home layouts ----------
-
-    int layoutRes() {
-        switch (layout) {
-            case "dock": return R.layout.layout_dock;
-            case "bento": return R.layout.layout_bento;
-            case "bottom": return R.layout.layout_bottom;
-            default: return R.layout.activity_main;
-        }
-    }
-
-    /** Width, height and gap (dp) of the app tiles on Home. */
-    int[] favTile() {
-        int[] f = fillTile();
-        return f != null ? f : favTile(iconScale());
-    }
-
+    // ---------- Control Center > Home screen ----------
     boolean showHints() { return prefs.getBoolean("showHints", true); }
 
-    /** Icons > "Show hints": the tips on Home, Recent and Wallpaper. */
-    void applyHints() {
-        for (int id : new int[]{R.id.homeHint, R.id.recentHint, R.id.wallHint}) {
-            View v = findViewById(id);
-            if (v != null) v.setVisibility(showHints() ? View.VISIBLE : View.GONE);
-        }
-    }
-
-    boolean showRecentButton() { return prefs.getBoolean("showRecentBtn", true); }
+    /** "Show tips under the apps". */
+    void applyHints() { homeHint.setVisibility(showHints() ? View.VISIBLE : View.GONE); }
 
     boolean showInputsButton() { return prefs.getBoolean("showInputsBtn", true); }
 
-    boolean showAppsButton() { return prefs.getBoolean("showAppsBtn", true); }
-
-    boolean showGameButton() { return prefs.getBoolean("showGameBtn", true); }
-
-    /** How many of the dock's tool buttons are shown. */
-    int toolCount() {
-        return (showAppsButton() ? 1 : 0) + (showInputsButton() ? 1 : 0) + (showGameButton() ? 1 : 0) + (showRecentButton() ? 1 : 0);
+    void applyButtons() {
+        qTop.show(R.id.actInputs, showInputsButton());
+        placeClock();
     }
 
-    /** Dock layout: each tool can be hidden (Icons). With none left, the divider goes too and the dock is just the apps. */
-    void applyRecentButton() {
-        if (!layout.equals("dock")) return;
-        int[] ids = {R.id.actApps, R.id.actInputs, R.id.actGame, R.id.actRecent};
-        boolean[] on = {showAppsButton(), showInputsButton(), showGameButton(), showRecentButton()};
-        for (int i = 0; i < ids.length; i++) {
-            View v = findViewById(ids[i]);
-            if (v != null) v.setVisibility(on[i] ? View.VISIBLE : View.GONE);
-        }
-        View div = findViewById(R.id.dockDivider);
-        if (div != null) div.setVisibility(toolCount() > 0 ? View.VISIBLE : View.GONE);
-        View bar = findViewById(R.id.dockBar);
-        if (bar != null) bar.setPadding(px(8), px(8), px(toolCount() > 0 ? 20 : 8), px(8));
-    }
-
-    boolean fillDock() { return layout.equals("dock") && prefs.getBoolean("fillDock", true); }
-
-    /** Dock with "Fill the dock" on and 3+ apps: the tiles share the whole app area (width, height 16:9 up to 110dp). Null otherwise. */
-    int[] fillTile() {
-        int n = 0;
-        for (String p : favs()) if (apps.containsKey(p)) n++;
-        if (n < 3 || !fillDock()) return null;
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int gap = 10;
-        int tools = toolCount();
-        // screen minus dock margins and padding (96 + 8 + 20), row padding (12), divider (9) and the tool buttons (54 each); with no tools there is no divider and 12 less padding
-        float room = dm.widthPixels / dm.density - (tools > 0 ? 145 + 54 * tools : 124);
-        int w = Math.max(64, (int) (room / n) - gap);
-        return new int[]{w, Math.min(Math.round(w * 9 / 16f), 110), gap};
-    }
-
-    int[] favTile(float scale) {
-        int[] t;
-        switch (layout) {
-            case "dock": t = new int[]{96, 54, 10}; break;
-            case "bento": t = new int[]{128, 72, 10}; break;
-            case "bottom": t = new int[]{128, 72, 12}; break;
-            default: t = new int[]{112, 63, 12};
-        }
-        t[0] = Math.round(t[0] * scale);
-        t[1] = Math.round(t[1] * scale);
-        return t;
-    }
-
-    /** The dock grows with the icon size, so lift its name label (and the focused tile's zoom) clear of it. */
-    void liftDockLabel() {
-        if (dockLabel == null) return;
-        FrameLayout.LayoutParams dl = (FrameLayout.LayoutParams) dockLabel.getLayoutParams();
-        dl.bottomMargin = px(136 + Math.round((favTile()[1] - 54) * 1.1f));
-        dockLabel.setLayoutParams(dl);
-    }
-
-    float iconScale() { return iconPct() / 100f; }
-
-    int skinIndex() {
-        String k = prefs.getString("skin", "default");
-        for (int i = 0; i < SKINS.length; i++) if (SKINS[i][0].equals(k)) return i;
-        return 0;
-    }
-
-    /** Width and height (dp) of a Continue Watching card. */
-    int[] contCard() { return layout.equals("bottom") ? new int[]{144, 81} : new int[]{160, 90}; }
-
-    View favScroll() { return findViewById(R.id.favScroll); }
-
-    /** Apps and Recent are laid out for the classic header; move them clear of this layout's own nav. */
-    void tweakNav() {
-        int dy, bottom = 0;
-        switch (layout) {
-            case "dock": case "bento": dy = -64; break;
-            case "bottom": dy = -64; bottom = 84; break;
-            default: return;
-        }
-        View h = findViewById(R.id.navHost);
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) h.getLayoutParams();
-        lp.topMargin = px(dy);
-        h.setLayoutParams(lp);
-        h.setPaddingRelative(0, 0, 0, px(bottom));
-    }
-
-    static String layoutName(String key) {
-        for (String[] l : LAYOUTS) if (l[0].equals(key)) return l[1];
-        return null;
-    }
-
-    /** One card per layout, each with a wireframe of it; OK picks, Back cancels. */
-    void pickLayout() {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_HORIZONTAL);
-        row.setClipToPadding(false); // the focused card grows into the padding
-        row.setClipChildren(false);
-        row.setPadding(px(12), px(20), px(12), px(22)); // room for the focused card to grow
-        AlertDialog dlg = dialog().setTitle("Home layout").setView(row).create();
-        View current = null;
-        for (String[] l : LAYOUTS) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setFocusable(true);
-            card.setBackgroundResource(R.drawable.bento_tile);
-            card.setPadding(px(8), px(8), px(8), px(8));
-            card.addView(new LayoutPreview(this, l[0]), new LinearLayout.LayoutParams(px(180), px(101)));
-            boolean cur = l[0].equals(layout);
-            TextView name = label((cur ? "✓  " : "") + l[1], 14);
-            name.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-            name.setPadding(0, px(8), 0, 0);
-            card.addView(name);
-            TextView sub = label(l[2], 11);
-            sub.setSingleLine(false);
-            sub.setAlpha(0.7f);
-            sub.setPadding(0, 0, 0, 0);
-            card.addView(sub);
-            card.setOnFocusChangeListener((v, f) -> zoom(v, f, 1.04f));
-            card.setOnClickListener(v -> {
-                dlg.dismiss();
-                if (cur) return;
-                prefs.edit().putString("layout", l[0]).apply();
-                toast("Home layout: " + l[1]);
-                recreate();
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.setMargins(px(7), 0, px(7), 0);
-            row.addView(card, lp);
-            if (cur) current = card;
-        }
-        dlg.show();
-        dlg.getWindow().setLayout(px(900), -2); // wide enough for all the cards
-        if (current != null) current.requestFocus();
-    }
-
+    // ---------- network ----------
     String netName() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
@@ -2023,80 +2051,34 @@ public class MainActivity extends Activity {
         return "Not connected";
     }
 
-    void updateNet() { setText(findViewById(R.id.netLabel), netName()); }
-
-    /** Live sub-lines of the Bento tiles. */
-    void updateTileInfo() {
-        TextView t = findViewById(R.id.recentSub);
-        if (t != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);
-            t.setText(String.format(Locale.US, "RAM %.1f / %.1f GB", (mi.totalMem - mi.availMem) / 1e9, mi.totalMem / 1e9));
-        }
-        setText(findViewById(R.id.appsSub), apps.size() + " installed");
+    void updateNet() {
+        findViewById(R.id.statusPill).setContentDescription(netName());
+        qTop.invalidate();
     }
 
     // ---------- helpers ----------
 
-    // Not every home layout has every button, so a missing view is simply skipped.
-    void click(int id, View.OnClickListener l) {
-        View v = findViewById(id);
-        if (v != null) v.setOnClickListener(l);
-    }
+    void click(int id, View.OnClickListener l) { findViewById(id).setOnClickListener(l); }
 
-    static void setText(TextView t, CharSequence s) { if (t != null) t.setText(s); }
-
-    boolean tabbing;
-    // Run `open` when the nav pill gets focus, then take focus back so the pills stay navigable.
-    void tab(int id, Runnable open) {
-        View pill = findViewById(id);
-        if (pill != null) pill.setOnFocusChangeListener((v, f) -> {
-            if (!f || tabbing) return;
-            tabbing = true;
-            open.run();
-            v.requestFocus();
-            tabbing = false;
-        });
-    }
-
-    // Up (Down on the bottom bar) from the Apps/Recent content goes to that screen's own pill, not whichever pill is geometrically nearest
-    // (which would switch screens).
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         int code = e.getKeyCode();
+        if (code == KeyEvent.KEYCODE_BACK && e.getAction() == KeyEvent.ACTION_DOWN)
+            backFresh = e.getRepeatCount() == 0 && e.getEventTime() - homeAt > 1000; // a held Back repeats
+        if (browse.key(e)) return true;
         if (moving != null && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT || code == KeyEvent.KEYCODE_DPAD_UP
                 || code == KeyEvent.KEYCODE_DPAD_DOWN || code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
             if (e.getAction() == KeyEvent.ACTION_DOWN) { // reorder mode owns the d-pad
-                if (code == KeyEvent.KEYCODE_DPAD_LEFT) moveFav(-1);
+                if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) endMove();
+                else if (moveFrom >= 0) moveInApps(code);
+                else if (code == KeyEvent.KEYCODE_DPAD_LEFT) moveFav(-1);
                 else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) moveFav(1);
-                else if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) endMove();
             }
             return true;
         }
-        View f = getCurrentFocus();
-        if (layout.equals("dock") && e.getAction() == KeyEvent.ACTION_DOWN && code == KeyEvent.KEYCODE_DPAD_UP && f != null
-                && f.getParent() == grid && appsOverlay.getVisibility() == View.VISIBLE) {
-            View up = f.focusSearch(View.FOCUS_UP);
-            if (up == null || up.getParent() != grid) { closeOverlays(); return true; } // top row: back to Home
-        }
-        int toNav = layout.equals("bottom") ? KeyEvent.KEYCODE_DPAD_DOWN : KeyEvent.KEYCODE_DPAD_UP;
-        if (e.getAction() == KeyEvent.ACTION_DOWN && e.getKeyCode() == toNav && f != null) {
-            View mine = appsOverlay.getVisibility() == View.VISIBLE ? findViewById(R.id.navApps)
-                    : recentOverlay.getVisibility() == View.VISIBLE ? findViewById(R.id.navRecent) : null;
-            View up = mine == null ? null : f.focusSearch(toNav == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN : View.FOCUS_UP);
-            if (up != null && up != mine && up.getParent() != null && header.findViewById(up.getId()) == up) {
-                mine.requestFocus();
-                return true;
-            }
-        }
+        if (slide.key(e)) return true;
         return super.dispatchKeyEvent(e);
     }
-
-    void zoom(View v, boolean focused, float s) {
-        v.animate().scaleX(focused ? s : 1f).scaleY(focused ? s : 1f).translationZ(focused ? px(4) : 0f).setDuration(140).start(); // Z puts it over its neighbours
-    }
-
-    AlertDialog.Builder dialog() { return new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert); }
 
     void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
 

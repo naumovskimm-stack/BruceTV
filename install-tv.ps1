@@ -8,7 +8,7 @@ $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
 if (-not $adb) { throw "adb isn't installed. Run: winget install Google.PlatformTools   (then open a new PowerShell window)" }
 
 if (-not $Apk) {
-    $rel = Invoke-RestMethod "https://api.github.com/repos/martintenovski/BruceTV/releases/latest"
+    $rel = Invoke-RestMethod "https://api.github.com/repos/bruce-tv-launcher/BruceTV/releases/latest"
     $asset = $rel.assets | Where-Object name -like "*.apk" | Select-Object -First 1
     if (-not $asset) { throw "No APK found on the latest release." }
     $Apk = Join-Path $env:TEMP $asset.name
@@ -23,11 +23,9 @@ if ($LASTEXITCODE -ne 0) { throw "Install failed." }
 
 $pkg = "com.bearacle.tv"
 $svc = "$pkg/.KeyService"
-& $adb -s $Tv shell appops set $pkg GET_USAGE_STATS allow
 & $adb -s $Tv shell appops set $pkg WRITE_SETTINGS allow
 & $adb -s $Tv shell appops set $pkg REQUEST_INSTALL_PACKAGES allow
 & $adb -s $Tv shell pm grant $pkg android.permission.READ_MEDIA_IMAGES
-& $adb -s $Tv shell pm grant $pkg com.android.providers.tv.permission.READ_EPG_DATA 2>$null
 & $adb -s $Tv shell cmd package set-home-activity "$pkg/.MainActivity"
 $enabled = (& $adb -s $Tv shell settings get secure enabled_accessibility_services).Trim()   # the Home button service
 if ($enabled -notmatch [regex]::Escape($svc)) {

@@ -7,8 +7,8 @@ android {
         applicationId 'com.bearacle.tv'
         minSdk 28
         targetSdk 33
-        versionCode 15
-        versionName '3.3'
+        versionCode 31
+        versionName '4.9'
     }
     buildTypes {
         release {

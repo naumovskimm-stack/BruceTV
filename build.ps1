@@ -20,11 +20,9 @@ if (-not $Tv) {
 & $adb -s $Tv install -r $apk
 $pkg = "com.bearacle.tv"
 $svc = "$pkg/.KeyService"
-& $adb -s $Tv shell appops set $pkg GET_USAGE_STATS allow
 & $adb -s $Tv shell appops set $pkg WRITE_SETTINGS allow
 & $adb -s $Tv shell appops set $pkg REQUEST_INSTALL_PACKAGES allow
 & $adb -s $Tv shell pm grant $pkg android.permission.READ_MEDIA_IMAGES
-& $adb -s $Tv shell pm grant $pkg com.android.providers.tv.permission.READ_EPG_DATA 2>$null
 & $adb -s $Tv shell cmd package set-home-activity "$pkg/.MainActivity"
 $enabled = (& $adb -s $Tv shell settings get secure enabled_accessibility_services).Trim()
 if ($enabled -notmatch [regex]::Escape($svc)) {

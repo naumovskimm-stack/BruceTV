@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Wallpaper and the settings window. Places and sizes: MainActivity.quietOver(). -->
+<merge xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <FrameLayout
+        android:id="@+id/wallOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/wallTitle"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:gravity="center_vertical"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="Wallpaper" />
+
+        <view
+            class="com.bearacle.tv.QuietTile$Strip"
+            android:id="@+id/wallStrip"
+            android:layout_width="match_parent"
+            android:layout_height="130dp"
+            android:defaultFocusHighlightEnabled="false"
+            android:overScrollMode="never"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/wallRow"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:orientation="horizontal" />
+        </view>
+
+        <TextView
+            android:id="@+id/wallCredit"
+            android:layout_width="wrap_content"
+            android:layout_height="24dp"
+            android:ellipsize="end"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:includeFontPadding="false"
+            android:singleLine="true"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <com.bearacle.tv.QuietPanel
+        android:id="@+id/controlOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+</merge>

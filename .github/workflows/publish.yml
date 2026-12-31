@@ -1,0 +1,55 @@
+# Makes the public release, so GitHub shows "github-actions" as its author and not a person.
+# Started by release.ps1, which first puts bruce-tv.apk and the notes in a draft release tagged upload-v<version>.
+# Nothing is public until the file in the new release is checked against the one in the draft.
+name: Publish
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version number, for example 4.9
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Publish the uploaded draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]] || fail "The version may only have digits and dots, like 4.9."
+          draft="upload-v$VERSION"
+          tag="v$VERSION"
+          cd "$RUNNER_TEMP"
+
+          [ "$(gh release view "$draft" --json isDraft --jq .isDraft)" = "true" ] || fail "There is no draft release $draft."
+          gh release download "$draft" --pattern bruce-tv.apk --dir uploaded
+          gh release view "$draft" --json body --jq .body > notes.md
+          grep -q '[^[:space:]]' notes.md || fail "The draft $draft has no notes."
+
+          # A draft of the same version is left over from a run that stopped halfway. A public one is never touched.
+          existing="$(gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.tagName == \"$tag\") | .isDraft")"
+          case "$existing" in
+            "") ;;
+            true) gh release delete "$tag" --yes ;;
+            *) fail "$tag is already published." ;;
+          esac
+
+          gh release create "$tag" uploaded/bruce-tv.apk --draft --target main --title "Bruce TV $VERSION" --notes-file notes.md
+          gh release download "$tag" --pattern bruce-tv.apk --dir released
+          want="$(sha256sum < uploaded/bruce-tv.apk)"
+          got="$(sha256sum < released/bruce-tv.apk)"
+          [ "$want" = "$got" ] || fail "The file in $tag is not the uploaded file. Nothing was published."
+
+          gh release edit "$tag" --draft=false --latest
+          echo "Published $tag, SHA-256 ${got%% *}"
+          gh release delete "$draft" --yes || fail "$tag is published, but the draft $draft could not be deleted."

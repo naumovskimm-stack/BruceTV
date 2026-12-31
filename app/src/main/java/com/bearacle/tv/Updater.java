@@ -18,9 +18,9 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-/** Self-update from the latest GitHub release of the public releases repo (tag "v2.1", one .apk asset, notes in the body). */
+/** Self-update from the latest GitHub release of REPO (keep release.ps1 and install-tv.ps1 in step; tag "v2.1", one .apk asset, notes in the body). */
 final class Updater {
-    static final String REPO = "martintenovski/BruceTV";
+    static final String REPO = "bruce-tv-launcher/BruceTV";
     static final String ACTION = "com.bearacle.tv.INSTALL_STATUS";
 
     static class Release { String version, notes, apkUrl; long size; }
@@ -29,7 +29,15 @@ final class Updater {
 
     /** The newest release, or null when the repo has none yet. */
     static Release latest() throws Exception {
-        JSONObject j = new JSONObject(new String(MainActivity.http("https://api.github.com/repos/" + REPO + "/releases/latest"), "UTF-8"));
+        HttpURLConnection h = (HttpURLConnection) new URL("https://api.github.com/repos/" + REPO + "/releases/latest").openConnection();
+        h.setConnectTimeout(8000);
+        h.setReadTimeout(15000);
+        h.setRequestProperty("User-Agent", "BruceTV");
+        JSONObject j;
+        try {
+            if (h.getResponseCode() == HttpURLConnection.HTTP_NOT_FOUND) return null; // nothing released yet
+            try (InputStream in = h.getInputStream()) { j = new JSONObject(new String(MainActivity.readAll(in), "UTF-8")); }
+        } finally { h.disconnect(); }
         JSONArray assets = j.getJSONArray("assets");
         for (int i = 0; i < assets.length(); i++) {
             JSONObject a = assets.getJSONObject(i);
@@ -90,6 +98,7 @@ final class Updater {
                 for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
                 s.fsync(os);
             }
+            KeyService.installing(c);
             // mutable: the system adds the status extras to this intent
             s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, Result.class).setAction(ACTION), // explicit: the receiver has no intent filter
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT).getIntentSender());

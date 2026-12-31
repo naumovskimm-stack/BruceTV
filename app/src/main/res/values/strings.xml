@@ -1,3 +1,3 @@
 <resources>
-    <string name="key_service_desc">Lets the Home button on the remote open Bruce TV, lets Control Center put the TV to sleep, and keeps the Game Mode loading screen up until Moonlight has connected. It only looks at Google TV home and Moonlight windows.</string>
+    <string name="key_service_desc">Lets the Home button on the remote open Bruce TV, lets Control Center put the TV to sleep, and lets left and right browse the art on Sony TVs. It notices when Google TV home opens. Only while the art is on, it also sees the remote\'s buttons and which app is in front. It never saves them, and it cannot read your screen.</string>
 </resources>

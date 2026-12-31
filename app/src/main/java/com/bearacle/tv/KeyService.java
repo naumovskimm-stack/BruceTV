@@ -2,157 +2,92 @@ package com.bearacle.tv;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
-import android.animation.TimeAnimator;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.PixelFormat;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.KeyEvent;
-import android.view.View;
-import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
-import android.view.accessibility.AccessibilityNodeInfo;
 
-/**
- * Sends the remote's Home button to Bruce TV (Google TV otherwise forces its own home), lets Control Center sleep
- * the TV, and holds the Game Mode loading screen over Moonlight until the stream is actually running.
- */
+import java.util.HashSet;
+import java.util.Set;
+
+/** Sends the remote's Home button to Bruce TV (Google TV otherwise forces its own home), lets Control Center sleep the TV,
+ *  and lets left and right browse Sony's art. */
 public class KeyService extends AccessibilityService {
 
     static KeyService instance;
+    private static boolean onScreen; // Bruce TV, in this run of the app
 
-    final Handler ui = new Handler(Looper.getMainLooper());
-    GameBootActivity.BootView cover;
-    TimeAnimator coverAnim;
-    long coverSince;
-    boolean sawGame, exitCover;
-    int clearChecks;
+    /** Notes for the first moments after an update. In a file of their own: the launcher takes empty settings for a fresh install. */
+    private static SharedPreferences notes(Context c) { return c.getSharedPreferences("update", MODE_PRIVATE); }
 
-    @Override protected void onServiceConnected() { instance = this; filterKeys(false); }
+    /** Bruce TV came on screen or left it. An update kills the app while it is on screen, so then "front" stays set. */
+    static void front(Context c, boolean on) {
+        onScreen = on;
+        if (on && instance != null) instance.homeShown();
+        SharedPreferences.Editor e = notes(c).edit().putBoolean("front", on);
+        if (on) e.remove("installAt"); // back from the TV's "Update this app?" screen
+        e.apply();
+    }
 
-    @Override public boolean onUnbind(Intent i) { hideCover(); instance = null; return super.onUnbind(i); }
+    /** Our own updater hands over the file: the TV's confirm screen comes in front of Bruce TV. */
+    static void installing(Context c) { notes(c).edit().putLong("installAt", System.currentTimeMillis()).commit(); }
 
     @Override
-    protected boolean onKeyEvent(KeyEvent e) {
-        if (e.getKeyCode() == KeyEvent.KEYCODE_HOME) {
-            if (e.getAction() == KeyEvent.ACTION_UP)
-                startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return true;
+    protected void onServiceConnected() {
+        instance = this;
+        filter(false); // after a crash the TV may still have the art's settings
+        IntentFilter f = new IntentFilter(Intent.ACTION_DREAMING_STARTED);
+        f.addAction(Intent.ACTION_DREAMING_STOPPED);
+        f.addAction(Intent.ACTION_SCREEN_OFF);
+        if (!listening) registerReceiver(screen, f);
+        listening = true;
+        reopenAfterUpdate();
+    }
+
+    /** An update stops Bruce TV, and Google's home appears before this service runs again, too early for onAccessibilityEvent.
+     *  So once after an update: open Bruce TV if it was on screen. If another app was, leave that alone. */
+    private void reopenAfterUpdate() {
+        long updated;
+        try { updated = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime; } catch (PackageManager.NameNotFoundException e) { return; }
+        SharedPreferences n = notes(this);
+        long before = n.getLong("updated", 0), sinceInstall = System.currentTimeMillis() - n.getLong("installAt", 0);
+        if (updated == before) { // a plain restart, also after a crash or a power cut: those leave the note behind too
+            if (!onScreen) n.edit().putBoolean("front", false).apply();
+            return;
         }
-        // Apollo never creates a virtual pad for this remote, so while a stream is up and the Game Mode server
-        // answers, its keys go straight to the menu over the LAN instead of into Moonlight (where Back would
-        // quit the stream and OK would launch whatever Moonlight's app list has focused).
-        String k = remoteKey(e.getKeyCode());
-        if (k == null) return false;
-        boolean stream = cover == null && inStream();
-        if (stream) startPolling();
-        if (e.getAction() == KeyEvent.ACTION_DOWN)
-            android.util.Log.i("LunaTV", "key " + e.getKeyCode() + " rep=" + e.getRepeatCount() + " -> " + k + " stream=" + stream + " pc=" + pcAlive + " menu=" + menuFocused);
-        if (!stream || !pcAlive) return false;
-        boolean held = e.getRepeatCount() > 0;
-        if (e.getAction() == KeyEvent.ACTION_DOWN && (!held || k.equals("up") || k.equals("down") || k.equals("left") || k.equals("right")))
-            net.execute(() -> { try { pc("POST", "/api/key/" + k); } catch (Exception ignored) { } });
-        return true;
+        boolean open = before != 0 && (n.getBoolean("front", false) || (sinceInstall >= 0 && sinceInstall < 10 * 60_000));
+        n.edit().putLong("updated", updated).remove("installAt").commit(); // on disk before anything opens, so it can never repeat
+        android.util.Log.i("BruceHome", "updated, " + (open ? "opening Bruce TV" : before == 0 ? "first run" : "another app was in front"));
+        if (open) openHome();
     }
 
-    static String remoteKey(int code) {
-        switch (code) {
-            case KeyEvent.KEYCODE_DPAD_UP: return "up";
-            case KeyEvent.KEYCODE_DPAD_DOWN: return "down";
-            case KeyEvent.KEYCODE_DPAD_LEFT: return "left";
-            case KeyEvent.KEYCODE_DPAD_RIGHT: return "right";
-            case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER: return "ok";
-            case KeyEvent.KEYCODE_BACK: return "back";
-            case KeyEvent.KEYCODE_MENU: case KeyEvent.KEYCODE_INFO: return "menu";
-            default: return null;
-        }
+    private void openHome() { startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+
+    @Override
+    public boolean onUnbind(Intent i) {
+        instance = null;
+        art = OFF;
+        ui.removeCallbacksAndMessages(null);
+        if (listening) unregisterReceiver(screen);
+        listening = false;
+        return super.onUnbind(i);
     }
-
-    // ---------- Game Mode remote bridge ----------
-
-    final java.util.concurrent.ExecutorService net = java.util.concurrent.Executors.newSingleThreadExecutor();
-    volatile boolean pcAlive, menuFocused;
-    boolean polling;
-    long streamSince;
-    String moonlightCls = "";
-
-    /** Moonlight is the app in front and not on its own PC/app list (decided live: window events can be missed). */
-    boolean inStream() {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        return root != null && root.getPackageName() != null && "com.limelight".contentEquals(root.getPackageName())
-                && !moonlightCls.equals("com.limelight.AppView") && !moonlightCls.equals("com.limelight.PcView");
-    }
-
-    String pc(String method, String path) throws Exception {
-        String ip = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getString("pc_ip", "");
-        if (ip.isEmpty()) throw new Exception("PC not set up");
-        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("http://" + ip + ":8765" + path).openConnection();
-        c.setRequestMethod(method);
-        c.setConnectTimeout(800);
-        c.setReadTimeout(800);
-        try (java.io.InputStream in = c.getInputStream()) { return new String(MainActivity.readAll(in)); }
-        finally { c.disconnect(); }
-    }
-
-    /**
-     * Key filtering makes the system stop auto-repeating volume keys (a held volume key steps once), so it is only on
-     * while a stream is up, where the remote's keys have to be intercepted. Elsewhere Home is handled by window events.
-     */
-    void filterKeys(boolean on) {
-        AccessibilityServiceInfo info = getServiceInfo();
-        if (info == null) return;
-        int flags = on ? info.flags | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-                : info.flags & ~AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
-        if (flags == info.flags) return;
-        info.flags = flags;
-        setServiceInfo(info);
-    }
-
-    void startPolling() {
-        filterKeys(true);
-        if (polling) return;
-        polling = true;
-        streamSince = SystemClock.uptimeMillis();
-        ui.post(pollFocus);
-    }
-
-    /** While Moonlight is in front, ask the PC once a second whether the Game Mode menu is up. */
-    final Runnable pollFocus = new Runnable() {
-        @Override public void run() {
-            AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (cover == null && (root == null || root.getPackageName() == null || !"com.limelight".contentEquals(root.getPackageName()))) {
-                polling = false;
-                pcAlive = menuFocused = false;
-                filterKeys(false);
-                return;
-            }
-            boolean early = SystemClock.uptimeMillis() - streamSince < 20_000;
-            net.execute(() -> {
-                try {
-                    String r = pc("GET", "/api/focus");
-                    pcAlive = r.contains("\"alive\": true");
-                    menuFocused = r.contains("\"menu\": true");
-                    // Exit Game Mode was picked: hide the PC desktop that shows while the stream winds down.
-                    if (r.contains("\"exiting\": true")) ui.post(() -> { if (inStream()) showCover("SEE YOU SOON", true); });
-                    // The menu window may appear after the stream does: keep asking the PC to raise it for a bit.
-                    if (!menuFocused && early) pc("POST", "/api/front");
-                } catch (Exception e) {
-                    pcAlive = menuFocused = false;
-                    android.util.Log.w("LunaTV", "Game Mode PC unreachable: " + e);
-                }
-            });
-            ui.postDelayed(this, 1000);
-        }
-    };
 
     /** The system power menu (Power off / Restart on Google TV). */
     static boolean powerMenu() { return instance != null && instance.performGlobalAction(GLOBAL_ACTION_POWER_DIALOG); }
 
     static boolean sleep() { return instance != null && instance.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN); }
 
-    /** Google TV opens its own home before key filters see Home, so swap it out the moment it appears. */
+    /** Google TV opens its own home on every Home press, so swap it out the moment it appears. */
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
         if (e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || e.getClassName() == null) return;
@@ -160,97 +95,187 @@ public class KeyService extends AccessibilityService {
         // Google TV's launcher, or the classic Android TV one that operator boxes (ARRIS...) still ship
         boolean googleHome = (cls.startsWith("com.google.android.apps.tv.launcherx.home.") && cls.endsWith("HomeActivity"))
                 || cls.equals("com.google.android.tvlauncher.MainActivity");
-        if (googleHome) {
-            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } else if (cls.startsWith("com.limelight.")) {
-            moonlightCls = cls;
-            if (cls.equals("com.limelight.Game")) {
-                // Any stream counts, however it was started (Bruce's Game Mode button or Moonlight itself).
-                sawGame = true;
-                startPolling();
-            } else if (sawGame && (cls.equals("com.limelight.AppView") || cls.equals("com.limelight.PcView"))) {
-                // The stream ended and Moonlight fell back to its own app list: go home to Bruce TV instead.
-                sawGame = false;
-                startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }
-        } else if (cls.equals(MainActivity.class.getName())) {
-            sawGame = false;
-        }
+        if (googleHome) { stopArt(); openHome(); return; }
+        if (art == OPENING || art == SHOWING) inFront(String.valueOf(e.getPackageName()), cls, e.isFullScreen());
     }
 
     @Override public void onInterrupt() { }
 
-    // ---------- Game Mode loading cover ----------
+    // ---------- Sony's art and the remote ----------
+    // Sony's screensaver ends on every button, but Sony's normal art screen shows the same pictures and changes them with left and right.
+    // So "the art" is that screen, and only while it is on this service sees the remote's buttons. It never logs or keeps them.
 
-    boolean showCover(String title) { return showCover(title, false); }
+    private static final String SONY = "com.sony.dtv.livingfit";
+    private static final ComponentName SONY_ART = new ComponentName(SONY, SONY + ".MainActivity");
+    private static final String[] HOMES = {"com.google.android.apps.tv.launcherx", "com.google.android.tvlauncher"}; // as in key_service.xml
 
-    /** exit: the closing screen, shown from the start of the intro until Bruce TV's home is back. */
-    boolean showCover(String title, boolean exit) {
-        if (cover != null) return true;
-        try {
-            cover = new GameBootActivity.BootView(this, title);
-            cover.hold = true;
-            if (exit) cover.sub = "Closing Game Mode…";
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                    PixelFormat.OPAQUE);
-            ((WindowManager) getSystemService(WINDOW_SERVICE)).addView(cover, lp);
-        } catch (Exception e) {
-            cover = null;
-            return false;
+    private static final int OFF = 0,
+            DREAM = 1,    // the TV's own screensaver runs
+            WAKING = 2,   // left or right ended it: the art screen comes next
+            OPENING = 3,  // the art screen is loading
+            SHOWING = 4;
+    private int art = OFF;
+    private boolean covered;  // another app came in front while the art was loading: its buttons are its own
+    private boolean listening;
+    private long idleMs;      // the TV's own time without a button before the screensaver
+    private long dreamAt;     // the art was left alone that long: start the screensaver as soon as Bruce TV is back
+    private final Set<Integer> held = new HashSet<>(); // buttons whose press we took: the release is ours too
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable giveUp = this::stopArt, open = this::showArt, unfilter = () -> filter(false), idle = this::idleArt;
+
+    private final BroadcastReceiver screen = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String a = String.valueOf(i.getAction());
+            if (a.equals(Intent.ACTION_DREAMING_STARTED)) {
+                stopArt();
+                if (hasArt()) { art = DREAM; filter(true); }
+            } else if (a.equals(Intent.ACTION_DREAMING_STOPPED)) {
+                if (art == WAKING) {
+                    ui.removeCallbacks(giveUp);
+                    art = OPENING;
+                    covered = false;
+                    ui.postDelayed(open, 500); // opened under a screensaver that is still closing, the art stays black
+                } else if (art == DREAM) stopArt();
+            } else if (art == OPENING || art == SHOWING) leaveArt(); // screen off: Sony's screen would keep the TV on after it wakes
+            else stopArt();
         }
-        GameBootActivity.BootView v = cover;
-        float start = exit ? 0.4f : GameBootActivity.COVER_START;
-        coverAnim = new TimeAnimator();
-        coverAnim.setTimeListener((a, total, dt) -> { v.t = start + total / 1000f; v.invalidate(); });
-        coverAnim.start();
-        coverSince = SystemClock.uptimeMillis();
-        exitCover = exit;
-        clearChecks = 0;
-        if (!exit) { sawGame = false; startPolling(); }
-        ui.postDelayed(this::checkCover, 500);
+    };
+
+    /** Opens the art instead of the screensaver. False: this TV has no Sony art, or another screensaver is chosen. */
+    static boolean openArt() { return instance != null && instance.hasArt() && instance.showArt(); }
+
+    /** Home was pressed, or something else brought Bruce TV to its home screen. */
+    static void homePressed() { if (instance != null) instance.stopArt(); }
+
+    private boolean hasArt() {
+        try {
+            String chosen = Settings.Secure.getString(getContentResolver(), "screensaver_components");
+            AccessibilityServiceInfo me = getServiceInfo();
+            return chosen != null && chosen.startsWith(SONY + "/")
+                    && me != null && (me.getCapabilities() & AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0
+                    && getPackageManager().getActivityInfo(SONY_ART, 0).exported;
+        } catch (Exception e) { return false; }
+    }
+
+    private boolean showArt() {
+        stopTimers();
+        art = OPENING;
+        covered = false;
+        filter(true);
+        try {
+            startActivity(new Intent(SONY + ".action.LAUNCH").setComponent(SONY_ART)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        } catch (Exception e) { stopArt(); return false; }
+        ui.postDelayed(giveUp, 8000); // it never came
         return true;
     }
 
-    /**
-     * Moonlight connects inside ShortcutTrampoline, then its Game activity, both behind a progress dialog.
-     * Lift the cover once Game is up with no dialog left, at once for an error dialog (so it can be read),
-     * when the user backs out of Moonlight, or after 40 s whatever happens.
-     */
-    void checkCover() {
-        if (cover == null) return;
-        long age = SystemClock.uptimeMillis() - coverSince;
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        boolean moonlight = root != null && root.getPackageName() != null && "com.limelight".contentEquals(root.getPackageName());
-        boolean spinner = moonlight && !root.findAccessibilityNodeInfosByViewId("android:id/progress").isEmpty();
-        boolean errorDialog = moonlight && !root.findAccessibilityNodeInfosByViewId("android:id/button1").isEmpty();
-        if (exitCover) {
-            // Stream over (Moonlight's list or its "stream ended" dialog), or it is taking too long: go home.
-            if (moonlight && (errorDialog || !inStream() || age > 8000))
-                startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            if ((root != null && !moonlight) || age > 20_000) hideCover();
-            else ui.postDelayed(this::checkCover, 300);
-            return;
-        }
-        boolean leftMoonlight = root != null && !moonlight && age > 4000;
-        clearChecks = sawGame && moonlight && !spinner ? clearChecks + 1 : 0;
-        if (errorDialog || leftMoonlight || clearChecks >= 3 || age > 40_000) hideCover();
-        else ui.postDelayed(this::checkCover, 300);
+    /** From now on every button is the TV's again. A button that is still down stays ours until it is released. */
+    private void stopArt() {
+        if (art == OFF) return;
+        art = OFF;
+        stopTimers();
+        if (held.isEmpty()) filter(false);
+        else ui.postDelayed(unfilter, 2000);
     }
 
-    void hideCover() {
-        if (cover == null) return;
-        // The stream is up (or resumed): make sure the menu, not some other PC window, is in front.
-        if (!exitCover) net.execute(() -> { try { pc("POST", "/api/front"); } catch (Exception ignored) { } });
-        GameBootActivity.BootView v = cover;
-        TimeAnimator a = coverAnim;
-        cover = null;
-        v.animate().alpha(0f).setDuration(350).withEndAction(() -> {
-            a.cancel();
-            try { ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(v); } catch (Exception ignored) { }
-        }).start();
+    private void leaveArt() { stopArt(); openHome(); }
+
+    private void stopTimers() { for (Runnable r : new Runnable[]{giveUp, open, unfilter, idle}) ui.removeCallbacks(r); }
+
+    /** Nobody touched the remote: Sony's art screen would keep the TV on all night, the TV's own screensaver lets it sleep. */
+    private void idleArt() {
+        dreamAt = SystemClock.uptimeMillis();
+        leaveArt();
+    }
+
+    private void homeShown() {
+        if (art == SHOWING) stopArt();
+        boolean dream = dreamAt != 0 && SystemClock.uptimeMillis() - dreamAt < 10_000;
+        dreamAt = 0;
+        if (dream) ui.postDelayed(() -> { // once Sony's screen is gone
+            try {
+                if (onScreen) startActivity(MainActivity.dreamIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception e) { /* the TV starts it by itself later */ }
+        }, 1000);
+    }
+
+    /** Buttons and the windows of all apps: only while the art is on. */
+    private void filter(boolean on) {
+        AccessibilityServiceInfo i = getServiceInfo();
+        if (i == null) return;
+        int flags = on ? i.flags | AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS : i.flags & ~AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
+        if (!on) held.clear();
+        if (flags == i.flags && on == (i.packageNames == null)) return;
+        i.flags = flags;
+        i.packageNames = on ? null : HOMES; // null = all apps
+        setServiceInfo(i);
+        android.util.Log.i("BruceArt", on ? "sees the buttons" : "no longer sees the buttons"); // never which button
+    }
+
+    /** A window came in front while the art loads or shows. */
+    private void inFront(String pkg, String cls, boolean fullScreen) {
+        if (pkg.equals(getPackageName())) return; // see homeShown()
+        if (pkg.equals(SONY)) {
+            if (art != OPENING || cls.startsWith("android.")) return; // android.* = the end of its screensaver
+            ui.removeCallbacks(giveUp);
+            art = SHOWING;
+            idleMs = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_OFF_TIMEOUT, 600_000);
+            waitIdle();
+        } else if (isApp(pkg, cls, fullScreen)) {
+            if (art == SHOWING) stopArt();
+            else covered = true;
+        }
+    }
+
+    /** An app's screen, not the volume bar or another small window on top. */
+    private boolean isApp(String pkg, String cls, boolean fullScreen) {
+        PackageManager pm = getPackageManager();
+        try { pm.getActivityInfo(new ComponentName(pkg, cls), 0); return true; } catch (PackageManager.NameNotFoundException e) { /* not a screen, or hidden from us */ }
+        try { pm.getApplicationInfo(pkg, 0); return false; } catch (PackageManager.NameNotFoundException e) { return fullScreen; }
+    }
+
+    private void waitIdle() {
+        ui.removeCallbacks(idle);
+        if (idleMs > 0) ui.postDelayed(idle, idleMs);
+    }
+
+    @Override
+    protected boolean onKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        if (e.getAction() == KeyEvent.ACTION_UP) {
+            boolean ours = held.remove(code);
+            if (art == OFF && held.isEmpty()) { ui.removeCallbacks(unfilter); ui.post(unfilter); }
+            return ours;
+        }
+        if (art == SHOWING) waitIdle();
+        if (e.getRepeatCount() > 0) return held.contains(code);
+        if (!take(code)) return false;
+        held.add(code);
+        return true;
+    }
+
+    /** What a press does while the art is on. True: it is ours, and no app gets it. */
+    private boolean take(int code) {
+        boolean side = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
+        boolean upDown = code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN;
+        boolean end = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || code == KeyEvent.KEYCODE_BACK;
+        switch (art) {
+            case DREAM: // left and right pass through: they end the screensaver
+                if (side) { art = WAKING; ui.postDelayed(giveUp, 6000); }
+                return upDown;
+            case WAKING:
+                if (end) { art = DREAM; ui.removeCallbacks(giveUp); } // changed their mind: ends as always
+                return side || upDown;
+            case OPENING:
+                if (covered) return false;
+                if (end) ui.post(this::leaveArt);
+                return end || side || upDown;
+            case SHOWING:
+                if (end) ui.post(this::leaveArt);
+                return end || upDown;
+        }
+        return false;
     }
 }
